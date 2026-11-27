@@ -286,4 +286,87 @@ describe('TradesTable modern web interactions', () => {
       })
     );
   });
+
+  it('filters trades with empty or whitespace-only journal notes via the No Note toggle and composes with other filters', async () => {
+    const trades: TradeDeal[] = [
+      // Winner with a real note
+      makeTrade({ ticket: 1001, symbol: 'EURUSD', net_profit: 100, note: 'Clean breakout entry', entry_grade: 'A', execution_grade: 'A', management_grade: 'A' }),
+      // Winner with empty note, but tagged & graded (reviewed, yet missing note)
+      makeTrade({ ticket: 1002, symbol: 'GBPUSD', net_profit: 80, note: '', setup_tag: 'Breakout', entry_grade: 'A', execution_grade: 'A', management_grade: 'A' }),
+      // Loser with whitespace-only note
+      makeTrade({ ticket: 1003, symbol: 'USDJPY', net_profit: -50, note: '   \n\t  ', entry_grade: 'C', execution_grade: 'C', management_grade: 'C' }),
+      // Loser with undefined note (unreviewed)
+      makeTrade({ ticket: 1004, symbol: 'AUDUSD', net_profit: -30, note: undefined }),
+    ];
+
+    dispose = render(
+      () => <TradesTable openTrades={[]} closedTrades={trades} mode="currency" />,
+      container
+    );
+    await Promise.resolve();
+
+    const getVisibleSymbols = () =>
+      Array.from(container.querySelectorAll('tbody tr td:first-child')).map((td) => td.textContent?.trim());
+
+    expect(getVisibleSymbols()).toEqual(['EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD']);
+
+    // Find the "No Note" toggle button and verify live count badge (3 empty-note trades: 1002, 1003, 1004)
+    const noNoteBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('No Note')
+    ) as HTMLButtonElement | undefined;
+    expect(noNoteBtn).toBeDefined();
+    expect(noNoteBtn!.getAttribute('aria-pressed')).toBe('false');
+    expect(noNoteBtn!.textContent).toContain('3');
+
+    // Toggle "No Note" on -> includes tagged/graded GBPUSD, whitespace USDJPY, undefined AUDUSD; excludes EURUSD
+    noNoteBtn!.click();
+    await Promise.resolve();
+    expect(noNoteBtn!.getAttribute('aria-pressed')).toBe('true');
+    expect(getVisibleSymbols()).toEqual(['GBPUSD', 'USDJPY', 'AUDUSD']);
+
+    // Compose with "winners" outcome filter -> only GBPUSD
+    const winnersBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim().toLowerCase() === 'winners'
+    ) as HTMLButtonElement;
+    winnersBtn.click();
+    await Promise.resolve();
+    expect(getVisibleSymbols()).toEqual(['GBPUSD']);
+
+    // Compose with "losers" + Grade "C" -> only USDJPY
+    const losersBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim().toLowerCase() === 'losers'
+    ) as HTMLButtonElement;
+    losersBtn.click();
+    await Promise.resolve();
+    expect(getVisibleSymbols()).toEqual(['USDJPY', 'AUDUSD']);
+
+    const gradeCBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'C'
+    ) as HTMLButtonElement;
+    gradeCBtn.click();
+    await Promise.resolve();
+    expect(getVisibleSymbols()).toEqual(['USDJPY']);
+
+    // Reset grade/outcome and toggle "No Note" off -> all 4 trades visible again
+    const allOutcomeBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim().toLowerCase() === 'all'
+    ) as HTMLButtonElement;
+    allOutcomeBtn.click();
+    const allGradeBtns = Array.from(container.querySelectorAll('button')).filter(
+      (b) => b.textContent?.trim() === 'All'
+    ) as HTMLButtonElement[];
+    allGradeBtns[allGradeBtns.length - 1]?.click();
+    noNoteBtn!.click();
+    await Promise.resolve();
+    expect(noNoteBtn!.getAttribute('aria-pressed')).toBe('false');
+    expect(getVisibleSymbols()).toEqual(['EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD']);
+
+    // Verify existing "Unreviewed" pill still excludes tagged/graded GBPUSD and graded USDJPY
+    const unreviewedBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim().toLowerCase() === 'unreviewed'
+    ) as HTMLButtonElement;
+    unreviewedBtn.click();
+    await Promise.resolve();
+    expect(getVisibleSymbols()).toEqual(['AUDUSD']);
+  });
 });

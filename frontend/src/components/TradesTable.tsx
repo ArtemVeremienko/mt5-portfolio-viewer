@@ -117,6 +117,10 @@ function isTradeReviewed(t: TradeDeal): boolean {
   );
 }
 
+function hasEmptyNote(t: TradeDeal): boolean {
+  return !(t.note || '').trim();
+}
+
 const HISTORY_COLUMN_KEYS = new Set<HistoryColumnKey>(HISTORY_COLUMNS.map((c) => c.key));
 const DEFAULT_VISIBLE_COLUMNS: HistoryColumnKey[] = HISTORY_COLUMNS
   .filter((c) => c.defaultVisible)
@@ -169,6 +173,7 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
   const [searchQuery, setSearchQuery] = createSignal('');
   const [outcomeFilter, setOutcomeFilter] = createSignal<'all' | 'winners' | 'losers' | 'unreviewed'>('all');
   const [gradeFilter, setGradeFilter] = createSignal<'all' | 'A' | 'B' | 'C'>('all');
+  const [emptyNotesOnly, setEmptyNotesOnly] = createSignal(false);
   const [tagFilter, setTagFilter] = createSignal<string>('');
   const initialSort = getStorageItem(SORT_STORAGE_KEY, DEFAULT_SORT, isValidSortConfig);
   const [sortBy, setSortBy] = createSignal<SortCol>(initialSort.sortBy);
@@ -487,9 +492,14 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
     setPage(1);
   };
 
+  const emptyNotesCount = createMemo(() =>
+    props.closedTrades.filter(hasEmptyNote).length
+  );
+
   const filteredClosed = () => {
     const q = searchQuery().trim().toUpperCase();
     const outcome = outcomeFilter();
+    const onlyEmptyNotes = emptyNotesOnly();
     const tag = tagFilter().trim().toLowerCase();
 
     const list = props.closedTrades.filter((t) => {
@@ -507,6 +517,7 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
       if (outcome === 'winners' && net <= 0) return false;
       if (outcome === 'losers' && net >= 0) return false;
       if (outcome === 'unreviewed' && isTradeReviewed(t)) return false;
+      if (onlyEmptyNotes && !hasEmptyNote(t)) return false;
       const gFilter = gradeFilter();
       if (gFilter !== 'all') {
         const overall = computeOverallGrade(t.entry_grade, t.execution_grade, t.management_grade);
@@ -899,6 +910,29 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
                   </button>
                 )}
               </For>
+              <span class="mx-1 text-slate-700">|</span>
+              <button
+                type="button"
+                aria-pressed={emptyNotesOnly()}
+                onClick={() => { setEmptyNotesOnly((prev) => !prev); setPage(1); }}
+                class={`px-2.5 py-1 rounded-lg font-medium border transition-colors inline-flex items-center gap-1.5 ${
+                  emptyNotesOnly()
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                    : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-white'
+                }`}
+                title="Show only trades with an empty journal note"
+              >
+                <span>No Note</span>
+                <span
+                  class={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+                    emptyNotesOnly()
+                      ? 'bg-amber-950/80 text-amber-200 border border-amber-400/30'
+                      : 'bg-slate-800 text-slate-300'
+                  }`}
+                >
+                  {emptyNotesCount()}
+                </span>
+              </button>
               <Show when={tagFilter()}>
                 <button
                   onClick={() => { setTagFilter(''); setPage(1); }}
