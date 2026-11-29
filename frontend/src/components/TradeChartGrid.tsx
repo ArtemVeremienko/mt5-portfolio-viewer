@@ -432,7 +432,7 @@ export const TradeChartGrid: Component<TradeChartGridProps> = (props) => {
   const netProfit = () => getNetProfit(props.trade);
 
   return (
-    <div class="h-full flex flex-col gap-2.5">
+    <div class="h-full min-h-0 flex flex-col gap-2">
       <div class="shrink-0 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
         <div class="flex items-center gap-2">
           <CandlestickChart size={14} class="text-blue-400" />
@@ -496,14 +496,14 @@ export const TradeChartGrid: Component<TradeChartGridProps> = (props) => {
       </div>
 
       <Show when={loading()}>
-        <div class="flex-1 min-h-[460px] bg-slate-950/70 border border-slate-800 rounded-xl flex items-center justify-center gap-2 text-xs text-slate-400">
+        <div class="flex-1 min-h-0 bg-slate-950/70 border border-slate-800 rounded-xl flex items-center justify-center gap-2 text-xs text-slate-400">
           <Loader2 size={16} class="animate-spin text-blue-400" />
           <span>Loading H1 / M5 / M1 candles...</span>
         </div>
       </Show>
 
       <Show when={!loading() && error()}>
-        <div class="flex-1 min-h-[240px] bg-slate-950/70 border border-rose-500/30 rounded-xl flex items-center justify-center text-xs text-rose-400 px-4 text-center">
+        <div class="flex-1 min-h-0 bg-slate-950/70 border border-rose-500/30 rounded-xl flex items-center justify-center text-xs text-rose-400 px-4 text-center">
           Failed to load trade candles: {error()}
         </div>
       </Show>
@@ -513,7 +513,7 @@ export const TradeChartGrid: Component<TradeChartGridProps> = (props) => {
           <Show
             when={hasAnyBars()}
             fallback={
-              <div class="flex-1 min-h-[460px] bg-slate-950/70 border border-slate-800 rounded-xl flex flex-col items-center justify-center gap-2 text-xs text-slate-400 px-6 text-center">
+              <div class="flex-1 min-h-0 bg-slate-950/70 border border-slate-800 rounded-xl flex flex-col items-center justify-center gap-2 text-xs text-slate-400 px-6 text-center">
                 <WifiOff size={20} class="text-slate-500" />
                 <p class="font-medium text-slate-300">No chart candles available for #{props.trade.ticket}</p>
                 <p class="text-[11px] text-slate-500 max-w-sm">
@@ -524,30 +524,30 @@ export const TradeChartGrid: Component<TradeChartGridProps> = (props) => {
               </div>
             }
           >
-            <div class="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-3 md:grid-rows-3 gap-2.5">
+            <div class="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-3 md:grid-rows-5 gap-2">
               <CandlePane
                 title="H1"
                 tfSeconds={3600}
                 bars={d().h1}
                 trade={props.trade}
-                heightClass="flex-1 min-h-[175px]"
-                spanClass="md:col-span-1 md:row-span-1 min-h-0"
+                heightClass="flex-1 min-h-[140px] lg:min-h-0"
+                spanClass="md:col-span-1 md:row-span-2 min-h-0"
               />
               <CandlePane
                 title="M5"
                 tfSeconds={300}
                 bars={d().m5}
                 trade={props.trade}
-                heightClass="flex-1 min-h-[175px]"
-                spanClass="md:col-span-2 md:row-span-1 min-h-0"
+                heightClass="flex-1 min-h-[140px] lg:min-h-0"
+                spanClass="md:col-span-2 md:row-span-2 min-h-0"
               />
               <CandlePane
                 title="M1"
                 tfSeconds={60}
                 bars={d().m1}
                 trade={props.trade}
-                heightClass="flex-1 min-h-[280px]"
-                spanClass="md:col-span-3 md:row-span-2 min-h-0"
+                heightClass="flex-1 min-h-[200px] lg:min-h-0"
+                spanClass="md:col-span-3 md:row-span-3 min-h-0"
               />
             </div>
           </Show>

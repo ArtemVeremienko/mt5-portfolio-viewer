@@ -1,10 +1,29 @@
 import { type Component, createEffect, createMemo, createSignal, createUniqueId, For, onMount, Show } from 'solid-js';
-import type { TradeDeal, OpenPosition, MetricMode, TradeScope, CashflowItem, TradeGrade, ReviewTag, ReviewTagKind, MistakeCategory } from '../types';
-import { Search, History, Download, X, ArrowUpDown, Tag, SlidersHorizontal, RotateCcw, CandlestickChart, Pencil, Trash2, Check } from 'lucide-solid';
+import type {
+  TradeDeal,
+  OpenPosition,
+  MetricMode,
+  TradeScope,
+  CashflowItem,
+  ReviewTag,
+  ReviewTagKind,
+  MistakeCategory,
+  ReviewCriterion,
+  ReviewCriterionKind,
+} from '../types';
+import { Search, History, Download, X, ArrowUpDown, Tag, SlidersHorizontal, RotateCcw, CandlestickChart, Pencil, Trash2, Check, Plus } from 'lucide-solid';
 import { getStorageItem, setStorageItem } from '../utils/storage';
 import { TradeChartGrid } from './TradeChartGrid';
 import { createTag, deleteTag as deleteTagApi, getTags, updateTag } from '../api/tags';
+import { createCriterion, deleteCriterion as deleteCriterionApi, getCriteria, updateCriterion } from '../api/criteria';
 import { saveTradeNote } from '../api/trades';
+import {
+  classifyTradeExit,
+  classifyTradeProcess,
+  computeCapturePreview,
+  isTradeReviewed,
+  parseTagList,
+} from '../utils/tradeReview';
 
 type HistoryColumnKey =
   | 'symbol'
@@ -27,7 +46,10 @@ type HistoryColumnKey =
   | 'r_multiple'
   | 'comment'
   | 'exit_tag'
-  | 'grade'
+  | 'process_score'
+  | 'exit_score'
+  | 'capture_ratio'
+  | 'left_on_table'
   | 'journal';
 
 interface HistoryColumnDef {
@@ -57,65 +79,14 @@ const HISTORY_COLUMNS: HistoryColumnDef[] = [
   { key: 'r_multiple', label: 'R-Multiple', defaultVisible: true },
   { key: 'comment', label: 'Comment', defaultVisible: true },
   { key: 'exit_tag', label: 'Exit', defaultVisible: true },
-  { key: 'grade', label: 'Grade', defaultVisible: true },
+  { key: 'process_score', label: 'Process', defaultVisible: true },
+  { key: 'exit_score', label: 'Exit Score', defaultVisible: true },
+  { key: 'capture_ratio', label: 'Capture %', defaultVisible: false },
+  { key: 'left_on_table', label: 'Left (R)', defaultVisible: false },
   { key: 'journal', label: 'Journal', defaultVisible: true },
 ];
 
-function parseTagList(raw?: string): string[] {
-  if (!raw) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const part of raw.split(',')) {
-    const trimmed = part.trim();
-    if (!trimmed) continue;
-    const key = trimmed.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push(trimmed);
-    }
-  }
-  return out;
-}
-
-const GRADE_OPTIONS: Array<'A' | 'B' | 'C'> = ['A', 'B', 'C'];
-const GRADE_SCORE: Record<'A' | 'B' | 'C', number> = { A: 3, B: 2, C: 1 };
-
-function isRatedGrade(g?: string): g is 'A' | 'B' | 'C' {
-  return g === 'A' || g === 'B' || g === 'C';
-}
-
-function computeOverallGrade(
-  entry?: TradeGrade,
-  execution?: TradeGrade,
-  management?: TradeGrade
-): TradeGrade {
-  if (!isRatedGrade(entry) || !isRatedGrade(execution) || !isRatedGrade(management)) {
-    return '';
-  }
-  const avg = (GRADE_SCORE[entry] + GRADE_SCORE[execution] + GRADE_SCORE[management]) / 3;
-  if (avg >= 2.5) return 'A';
-  if (avg >= 1.5) return 'B';
-  return 'C';
-}
-
-function gradeBadgeClass(grade: TradeGrade): string {
-  if (grade === 'A') return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30';
-  if (grade === 'B') return 'bg-amber-500/15 text-amber-300 border-amber-500/30';
-  if (grade === 'C') return 'bg-rose-500/15 text-rose-400 border-rose-500/30';
-  return 'bg-slate-800/70 text-slate-400 border-slate-700';
-}
-
-function isTradeReviewed(t: TradeDeal): boolean {
-  return Boolean(
-    t.note ||
-      t.setup_tag ||
-      t.mistake_tag ||
-      t.exit_tag ||
-      t.entry_grade ||
-      t.execution_grade ||
-      t.management_grade
-  );
-}
+type ProcessFilterValue = 'all' | 'clean_process' | 'violation' | 'clean_exit' | 'exit_leak' | 'unscored';
 
 function hasEmptyNote(t: TradeDeal): boolean {
   return !(t.note || '').trim();
@@ -172,7 +143,7 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
   const [activeTab, setActiveTab] = createSignal<'open' | 'history' | 'playbook' | 'cashflows'>('history');
   const [searchQuery, setSearchQuery] = createSignal('');
   const [outcomeFilter, setOutcomeFilter] = createSignal<'all' | 'winners' | 'losers' | 'unreviewed'>('all');
-  const [gradeFilter, setGradeFilter] = createSignal<'all' | 'A' | 'B' | 'C'>('all');
+  const [processFilter, setProcessFilter] = createSignal<ProcessFilterValue>('all');
   const [emptyNotesOnly, setEmptyNotesOnly] = createSignal(false);
   const [tagFilter, setTagFilter] = createSignal<string>('');
   const initialSort = getStorageItem(SORT_STORAGE_KEY, DEFAULT_SORT, isValidSortConfig);
@@ -192,9 +163,22 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
   const [editTagName, setEditTagName] = createSignal('');
   const [editTagCategory, setEditTagCategory] = createSignal<MistakeCategory>('entry');
   const [savingTagEdit, setSavingTagEdit] = createSignal(false);
-  const [entryGrade, setEntryGrade] = createSignal<TradeGrade>('');
-  const [executionGrade, setExecutionGrade] = createSignal<TradeGrade>('');
-  const [managementGrade, setManagementGrade] = createSignal<TradeGrade>('');
+  const [reviewCriteria, setReviewCriteria] = createSignal<ReviewCriterion[]>([]);
+  const [processChecks, setProcessChecks] = createSignal<Record<number, boolean> | null>(null);
+  const [exitChecks, setExitChecks] = createSignal<Record<number, boolean> | null>(null);
+  const [processChecksDirty, setProcessChecksDirty] = createSignal(false);
+  const [exitChecksDirty, setExitChecksDirty] = createSignal(false);
+  const [potentialMfeInput, setPotentialMfeInput] = createSignal('');
+  const [structuralMfeOpen, setStructuralMfeOpen] = createSignal(false);
+  const [manageCriteriaMode, setManageCriteriaMode] = createSignal(false);
+  const [newCriterionKind, setNewCriterionKind] = createSignal<ReviewCriterionKind>('process');
+  const [newCriterionName, setNewCriterionName] = createSignal('');
+  const [newCriterionDesc, setNewCriterionDesc] = createSignal('');
+  const [editingCriterionId, setEditingCriterionId] = createSignal<number | null>(null);
+  const [editCriterionName, setEditCriterionName] = createSignal('');
+  const [editCriterionDesc, setEditCriterionDesc] = createSignal('');
+  const [savingCriterion, setSavingCriterion] = createSignal(false);
+  const [criteriaError, setCriteriaError] = createSignal<string | null>(null);
   const [initialSlInput, setInitialSlInput] = createSignal('');
   const [initialSlOpen, setInitialSlOpen] = createSignal(false);
   const [savingNote, setSavingNote] = createSignal(false);
@@ -249,12 +233,30 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
     }
   };
 
+  const fetchReviewCriteria = async () => {
+    try {
+      const data = await getCriteria();
+      setReviewCriteria(data.criteria || []);
+    } catch (e) {
+      console.error('Failed to load review criteria:', e);
+    }
+  };
+
   onMount(() => {
     if (props.openTrades.length > 0) {
       setActiveTab('open');
     }
     fetchReviewTags();
+    fetchReviewCriteria();
   });
+
+  const processCriteria = createMemo(() =>
+    reviewCriteria().filter((c) => c.kind === 'process' && c.is_active)
+  );
+
+  const exitCriteria = createMemo(() =>
+    reviewCriteria().filter((c) => c.kind === 'exit' && c.is_active)
+  );
 
   const setupLibraryTags = createMemo(() =>
     reviewTags()
@@ -388,6 +390,121 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
     }
   };
 
+  const toggleCriterionCheck = (kind: ReviewCriterionKind, criterionId: number) => {
+    const activeList = kind === 'process' ? processCriteria() : exitCriteria();
+    const getter = kind === 'process' ? processChecks : exitChecks;
+    const setter = kind === 'process' ? setProcessChecks : setExitChecks;
+    const setDirty = kind === 'process' ? setProcessChecksDirty : setExitChecksDirty;
+    const current = getter();
+    setDirty(true);
+    const next: Record<number, boolean> = {};
+    for (const c of activeList) {
+      const base = current ? Boolean(current[c.id]) : false;
+      next[c.id] = c.id === criterionId ? !base : base;
+    }
+    setter(next);
+  };
+
+  const markZeroChecks = (kind: ReviewCriterionKind) => {
+    const activeList = kind === 'process' ? processCriteria() : exitCriteria();
+    const setter = kind === 'process' ? setProcessChecks : setExitChecks;
+    const setDirty = kind === 'process' ? setProcessChecksDirty : setExitChecksDirty;
+    setDirty(true);
+    const zero: Record<number, boolean> = {};
+    for (const c of activeList) {
+      zero[c.id] = false;
+    }
+    setter(zero);
+  };
+
+  const addCriterion = async () => {
+    const name = newCriterionName().trim();
+    if (!name) return;
+    setSavingCriterion(true);
+    setCriteriaError(null);
+    try {
+      const res = await createCriterion({
+        kind: newCriterionKind(),
+        name,
+        description: newCriterionDesc().trim(),
+      });
+      const created = res.criterion;
+      if (created.kind === 'process' && processChecksDirty() && processChecks() !== null) {
+        setProcessChecks((prev) => ({ ...(prev || {}), [created.id]: false }));
+      } else if (created.kind === 'exit' && exitChecksDirty() && exitChecks() !== null) {
+        setExitChecks((prev) => ({ ...(prev || {}), [created.id]: false }));
+      }
+      setNewCriterionName('');
+      setNewCriterionDesc('');
+      await fetchReviewCriteria();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Failed to create criterion';
+      setCriteriaError(msg);
+      console.error('Failed to create criterion:', e);
+    } finally {
+      setSavingCriterion(false);
+    }
+  };
+
+  const startEditingCriterion = (c: ReviewCriterion) => {
+    setCriteriaError(null);
+    setEditingCriterionId(c.id);
+    setEditCriterionName(c.name);
+    setEditCriterionDesc(c.description);
+  };
+
+  const saveCriterionEdit = async (c: ReviewCriterion) => {
+    const name = editCriterionName().trim();
+    if (!name) return;
+    setSavingCriterion(true);
+    setCriteriaError(null);
+    try {
+      await updateCriterion(c.id, {
+        name,
+        description: editCriterionDesc().trim(),
+      });
+      setEditingCriterionId(null);
+      await fetchReviewCriteria();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Failed to update criterion';
+      setCriteriaError(msg);
+      console.error('Failed to update criterion:', e);
+    } finally {
+      setSavingCriterion(false);
+    }
+  };
+
+  const archiveCriterion = async (c: ReviewCriterion) => {
+    if (!window.confirm(`Archive checklist item "${c.name}"? Past trade scores remain preserved.`)) return;
+    setCriteriaError(null);
+    try {
+      await deleteCriterionApi(c.id);
+      if (c.kind === 'process' && processChecksDirty()) {
+        setProcessChecks((prev) => {
+          if (!prev) return null;
+          const next = { ...prev };
+          delete next[c.id];
+          return Object.keys(next).length > 0 ? next : null;
+        });
+      } else if (c.kind === 'exit' && exitChecksDirty()) {
+        setExitChecks((prev) => {
+          if (!prev) return null;
+          const next = { ...prev };
+          delete next[c.id];
+          return Object.keys(next).length > 0 ? next : null;
+        });
+      }
+      if (editingCriterionId() === c.id) {
+        setEditingCriterionId(null);
+      }
+      await fetchReviewCriteria();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Failed to archive criterion';
+      setCriteriaError(msg);
+      console.error('Failed to archive criterion:', e);
+    }
+  };
+
   const openNoteEditor = (t: TradeDeal) => {
     setEditingTrade(t);
     setNoteText(t.note || '');
@@ -396,14 +513,120 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
     setMistakeTags(parseTagList(t.mistake_tag));
     setCustomMistakeInput('');
     setManageTagsMode(false);
+    setManageCriteriaMode(false);
+    setCriteriaError(null);
+    setEditingCriterionId(null);
     setEditingTagId(null);
-    setEntryGrade(t.entry_grade || '');
-    setExecutionGrade(t.execution_grade || '');
-    setManagementGrade(t.management_grade || '');
+    setProcessChecksDirty(false);
+    setExitChecksDirty(false);
+
+    if (t.process_score != null && t.process_max != null && t.process_max > 0) {
+      const initProc: Record<number, boolean> = {};
+      for (const [k, v] of Object.entries(t.process_checks || {})) {
+        const num = Number(k);
+        if (Number.isFinite(num)) {
+          initProc[num] = Boolean(v);
+        }
+      }
+      setProcessChecks(initProc);
+    } else {
+      setProcessChecks(null);
+    }
+
+    if (t.exit_score != null && t.exit_max != null && t.exit_max > 0) {
+      const initExit: Record<number, boolean> = {};
+      for (const [k, v] of Object.entries(t.exit_checks || {})) {
+        const num = Number(k);
+        if (Number.isFinite(num)) {
+          initExit[num] = Boolean(v);
+        }
+      }
+      setExitChecks(initExit);
+    } else {
+      setExitChecks(null);
+    }
+
+    const hasManualMfe = t.potential_mfe_r != null && t.potential_mfe_r > 0;
+    setPotentialMfeInput(hasManualMfe ? String(t.potential_mfe_r) : '');
+    setStructuralMfeOpen(hasManualMfe);
     const hasManualSl = t.initial_sl != null && t.initial_sl > 0;
     setInitialSlInput(hasManualSl ? String(t.initial_sl) : '');
     setInitialSlOpen(hasManualSl);
   };
+
+  const potentialMfeValidation = createMemo(() => {
+    const raw = potentialMfeInput().trim();
+    if (!raw) return { value: null as number | null, error: null as string | null };
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      return { value: null, error: 'Enter a positive R value.' };
+    }
+    return { value: Math.round(parsed * 100) / 100, error: null };
+  });
+
+  const liveCapturePreview = createMemo(() => {
+    const t = editingTrade();
+    if (!t) return null;
+    const pot = potentialMfeValidation().value;
+    return computeCapturePreview(
+      t.r_multiple || 0,
+      t.mfe_r || 0,
+      t.post_exit_mfe_r || 0,
+      pot
+    );
+  });
+
+  const processScoreSummary = createMemo(() => {
+    const t = editingTrade();
+    const checks = processChecks();
+    const list = processCriteria();
+    if (
+      !processChecksDirty() &&
+      t &&
+      t.process_score != null &&
+      t.process_max != null &&
+      t.process_max > 0
+    ) {
+      return {
+        scored: true,
+        score: t.process_score,
+        max: t.process_max,
+        isClean: t.process_score * 5 >= t.process_max * 4,
+      };
+    }
+    if (checks === null || list.length === 0) {
+      return { scored: false, score: 0, max: list.length, isClean: false };
+    }
+    const score = list.reduce((acc, c) => acc + (checks[c.id] ? 1 : 0), 0);
+    const max = list.length;
+    return { scored: true, score, max, isClean: score * 5 >= max * 4 };
+  });
+
+  const exitScoreSummary = createMemo(() => {
+    const t = editingTrade();
+    const checks = exitChecks();
+    const list = exitCriteria();
+    if (
+      !exitChecksDirty() &&
+      t &&
+      t.exit_score != null &&
+      t.exit_max != null &&
+      t.exit_max > 0
+    ) {
+      return {
+        scored: true,
+        score: t.exit_score,
+        max: t.exit_max,
+        isClean: t.exit_score >= t.exit_max,
+      };
+    }
+    if (checks === null || list.length === 0) {
+      return { scored: false, score: 0, max: list.length, isClean: false };
+    }
+    const score = list.reduce((acc, c) => acc + (checks[c.id] ? 1 : 0), 0);
+    const max = list.length;
+    return { scored: true, score, max, isClean: score >= max };
+  });
 
   const initialSlValidation = createMemo(() => {
     const t = editingTrade();
@@ -457,6 +680,8 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
     if (!t) return;
     const { value: parsedInitialSl, error: slError } = initialSlValidation();
     if (slError) return;
+    const { value: parsedPotentialMfe, error: mfeError } = potentialMfeValidation();
+    if (mfeError) return;
     setSavingNote(true);
     try {
       await saveTradeNote({
@@ -466,10 +691,13 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
         setup_tag: setupTag(),
         exit_tag: exitTag().trim(),
         mistake_tag: mistakeTags().join(', '),
-        entry_grade: entryGrade(),
-        execution_grade: executionGrade(),
-        management_grade: managementGrade(),
+        entry_grade: t.entry_grade || '',
+        execution_grade: t.execution_grade || '',
+        management_grade: t.management_grade || '',
         initial_sl: parsedInitialSl,
+        ...(processChecksDirty() ? { process_checks: processChecks() } : {}),
+        ...(exitChecksDirty() ? { exit_checks: exitChecks() } : {}),
+        potential_mfe_r: parsedPotentialMfe,
       });
       setEditingTrade(null);
       await fetchReviewTags();
@@ -518,11 +746,12 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
       if (outcome === 'losers' && net >= 0) return false;
       if (outcome === 'unreviewed' && isTradeReviewed(t)) return false;
       if (onlyEmptyNotes && !hasEmptyNote(t)) return false;
-      const gFilter = gradeFilter();
-      if (gFilter !== 'all') {
-        const overall = computeOverallGrade(t.entry_grade, t.execution_grade, t.management_grade);
-        if (overall !== gFilter) return false;
-      }
+      const pFilter = processFilter();
+      if (pFilter === 'clean_process' && classifyTradeProcess(t) !== 'clean') return false;
+      if (pFilter === 'violation' && classifyTradeProcess(t) !== 'violation') return false;
+      if (pFilter === 'clean_exit' && classifyTradeExit(t) !== 'clean_exit') return false;
+      if (pFilter === 'exit_leak' && classifyTradeExit(t) !== 'exit_leak') return false;
+      if (pFilter === 'unscored' && classifyTradeProcess(t) !== 'unscored') return false;
       if (tag) {
         const sTag = (t.setup_tag || '').trim().toLowerCase();
         const eTag = (t.exit_tag || '').trim().toLowerCase();
@@ -584,24 +813,111 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
     };
   });
 
-  const gradeAnalytics = createMemo(() => {
-    type GradeRow = { grade: 'A' | 'B' | 'C'; trades: number; won: number; totalR: number; totalProfit: number };
-    const map: Record<'A' | 'B' | 'C', GradeRow> = {
-      A: { grade: 'A', trades: 0, won: 0, totalR: 0, totalProfit: 0 },
-      B: { grade: 'B', trades: 0, won: 0, totalR: 0, totalProfit: 0 },
-      C: { grade: 'C', trades: 0, won: 0, totalR: 0, totalProfit: 0 },
+  const processExitAnalytics = createMemo(() => {
+    type BucketRow = {
+      key: ProcessFilterValue;
+      label: string;
+      badge: string;
+      badgeClass: string;
+      trades: number;
+      won: number;
+      totalR: number;
+      totalProfit: number;
+      leftOnTableR: number;
     };
+
+    const procBuckets: Record<'clean_process' | 'violation' | 'unscored', BucketRow> = {
+      clean_process: {
+        key: 'clean_process',
+        label: 'Clean Process (≥80%)',
+        badge: 'Clean',
+        badgeClass: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+        trades: 0,
+        won: 0,
+        totalR: 0,
+        totalProfit: 0,
+        leftOnTableR: 0,
+      },
+      violation: {
+        key: 'violation',
+        label: 'Process Violation (<80%)',
+        badge: 'Violation',
+        badgeClass: 'bg-rose-500/15 text-rose-400 border-rose-500/30',
+        trades: 0,
+        won: 0,
+        totalR: 0,
+        totalProfit: 0,
+        leftOnTableR: 0,
+      },
+      unscored: {
+        key: 'unscored',
+        label: 'Unscored',
+        badge: 'Unscored',
+        badgeClass: 'bg-slate-800/70 text-slate-300 border-slate-700',
+        trades: 0,
+        won: 0,
+        totalR: 0,
+        totalProfit: 0,
+        leftOnTableR: 0,
+      },
+    };
+
+    const exitBuckets: Record<'clean_exit' | 'exit_leak', BucketRow> = {
+      clean_exit: {
+        key: 'clean_exit',
+        label: 'Clean Exit (100%)',
+        badge: 'Clean Exit',
+        badgeClass: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+        trades: 0,
+        won: 0,
+        totalR: 0,
+        totalProfit: 0,
+        leftOnTableR: 0,
+      },
+      exit_leak: {
+        key: 'exit_leak',
+        label: 'Exit Leak (<100%)',
+        badge: 'Exit Leak',
+        badgeClass: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+        trades: 0,
+        won: 0,
+        totalR: 0,
+        totalProfit: 0,
+        leftOnTableR: 0,
+      },
+    };
+
     for (const t of props.closedTrades) {
-      const overall = computeOverallGrade(t.entry_grade, t.execution_grade, t.management_grade);
-      if (!isRatedGrade(overall)) continue;
       const net = getNetProfit(t);
-      const cur = map[overall];
-      cur.trades += 1;
-      if (net > 0) cur.won += 1;
-      cur.totalR += t.r_multiple || 0;
-      cur.totalProfit += net;
+      const rMult = t.r_multiple || 0;
+      const leftR = t.left_on_table_r || 0;
+
+      const pStatus = classifyTradeProcess(t);
+      const pKey = pStatus === 'clean' ? 'clean_process' : pStatus === 'violation' ? 'violation' : 'unscored';
+      const pRow = procBuckets[pKey];
+      pRow.trades += 1;
+      if (net > 0) pRow.won += 1;
+      pRow.totalR += rMult;
+      pRow.totalProfit += net;
+      pRow.leftOnTableR += leftR;
+
+      const eStatus = classifyTradeExit(t);
+      if (eStatus === 'clean_exit' || eStatus === 'exit_leak') {
+        const eRow = exitBuckets[eStatus];
+        eRow.trades += 1;
+        if (net > 0) eRow.won += 1;
+        eRow.totalR += rMult;
+        eRow.totalProfit += net;
+        eRow.leftOnTableR += leftR;
+      }
     }
-    return GRADE_OPTIONS.map((g) => map[g]).filter((r) => r.trades > 0);
+
+    return {
+      processRows: [procBuckets.clean_process, procBuckets.violation, procBuckets.unscored].filter(
+        (r) => r.trades > 0
+      ),
+      exitRows: [exitBuckets.clean_exit, exitBuckets.exit_leak].filter((r) => r.trades > 0),
+    };
   });
 
   const paginatedClosed = () => {
@@ -636,7 +952,8 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
       'Ticket', 'OpenTimeUTC', 'CloseTimeUTC', 'Duration', 'Type', 'Symbol',
       'Lots', 'OpenPrice', 'ClosePrice', 'SL', 'TP', 'Pips', 'GrossProfit', 'Swap',
       'Commission', 'NetProfit', 'Risk1R', 'RMultiple', 'MAE_Amt', 'MFE_Amt',
-      'EntryGrade', 'ExecutionGrade', 'ManagementGrade', 'OverallGrade',
+      'PostExitMFE_R', 'PotentialMFE_R', 'EffectiveMFE_R', 'CaptureRatioPct', 'LeftOnTableR',
+      'ProcessScore', 'ProcessMax', 'ExitScore', 'ExitMax',
       'SetupTag', 'ExitTag', 'MistakeTag', 'Note', 'Comment'
     ];
     const escape = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
@@ -663,10 +980,15 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
         t.r_multiple.toFixed(2),
         (t.mae_amount || 0).toFixed(2),
         (t.mfe_amount || 0).toFixed(2),
-        t.entry_grade || '',
-        t.execution_grade || '',
-        t.management_grade || '',
-        computeOverallGrade(t.entry_grade, t.execution_grade, t.management_grade),
+        (t.post_exit_mfe_r ?? 0).toFixed(2),
+        t.potential_mfe_r ?? '',
+        (t.effective_mfe_r ?? 0).toFixed(2),
+        t.capture_ratio_pct ?? '',
+        (t.left_on_table_r ?? 0).toFixed(2),
+        t.process_score ?? '',
+        t.process_max ?? '',
+        t.exit_score ?? '',
+        t.exit_max ?? '',
         t.setup_tag || '',
         t.exit_tag || '',
         t.mistake_tag || '',
@@ -895,18 +1217,26 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
                 )}
               </For>
               <span class="mx-1 text-slate-700">|</span>
-              <span class="text-slate-500 font-medium mr-0.5">Grade:</span>
-              <For each={['all', 'A', 'B', 'C'] as const}>
-                {(g) => (
+              <span class="text-slate-500 font-medium mr-0.5">Process:</span>
+              <For each={[
+                { value: 'all' as ProcessFilterValue, label: 'All', activeClass: 'bg-blue-600/20 text-blue-300 border-blue-500/40' },
+                { value: 'clean_process' as ProcessFilterValue, label: 'Clean Process', activeClass: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' },
+                { value: 'violation' as ProcessFilterValue, label: 'Violation', activeClass: 'bg-rose-500/15 text-rose-400 border-rose-500/30' },
+                { value: 'clean_exit' as ProcessFilterValue, label: 'Clean Exit', activeClass: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' },
+                { value: 'exit_leak' as ProcessFilterValue, label: 'Exit Leak', activeClass: 'bg-amber-500/15 text-amber-300 border-amber-500/30' },
+                { value: 'unscored' as ProcessFilterValue, label: 'Unscored', activeClass: 'bg-slate-800 text-slate-200 border-slate-600' },
+              ]}>
+                {(item) => (
                   <button
-                    onClick={() => { setGradeFilter(g); setPage(1); }}
+                    type="button"
+                    onClick={() => { setProcessFilter(item.value); setPage(1); }}
                     class={`px-2 py-1 rounded-lg font-medium border transition-colors ${
-                      gradeFilter() === g
-                        ? (g === 'all' ? 'bg-blue-600/20 text-blue-300 border-blue-500/40' : gradeBadgeClass(g))
+                      processFilter() === item.value
+                        ? item.activeClass
                         : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-white'
                     }`}
                   >
-                    {g === 'all' ? 'All' : g}
+                    {item.label}
                   </button>
                 )}
               </For>
@@ -1003,7 +1333,10 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
                   </Show>
                   <Show when={isColVisible('comment')}><th class="py-2.5 px-2">Comment</th></Show>
                   <Show when={isColVisible('exit_tag')}><th class="py-2.5 px-2">Exit</th></Show>
-                  <Show when={isColVisible('grade')}><th class="py-2.5 px-2">Grade</th></Show>
+                  <Show when={isColVisible('process_score')}><th class="py-2.5 px-2">Process</th></Show>
+                  <Show when={isColVisible('exit_score')}><th class="py-2.5 px-2">Exit Score</th></Show>
+                  <Show when={isColVisible('capture_ratio')}><th class="py-2.5 px-2 text-right">Capture %</th></Show>
+                  <Show when={isColVisible('left_on_table')}><th class="py-2.5 px-2 text-right">Left (R)</th></Show>
                   <Show when={isColVisible('journal')}><th class="py-2.5 px-2">Journal</th></Show>
                 </tr>
               </thead>
@@ -1147,29 +1480,97 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
                           </button>
                         </td>
                       </Show>
-                      <Show when={isColVisible('grade')}>
+                      <Show when={isColVisible('process_score')}>
                         <td class="py-2 px-2">
-                          {(() => {
-                            const hasAny = Boolean(t.entry_grade || t.execution_grade || t.management_grade);
-                            const overall = computeOverallGrade(t.entry_grade, t.execution_grade, t.management_grade);
-                            const sub = `${t.entry_grade || '—'}/${t.execution_grade || '—'}/${t.management_grade || '—'}`;
-                            return (
+                          <Show
+                            when={t.process_score != null && t.process_max != null && t.process_max > 0}
+                            fallback={
                               <button
+                                type="button"
                                 onClick={() => openNoteEditor(t)}
-                                class={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono border transition-colors ${
-                                  hasAny
-                                    ? gradeBadgeClass(overall)
-                                    : 'bg-slate-800/40 text-slate-500 border-slate-800 hover:text-slate-300'
-                                }`}
-                                title={`Entry: ${t.entry_grade || 'Unrated'} | Execution: ${t.execution_grade || 'Unrated'} | Management: ${t.management_grade || 'Unrated'}`}
+                                class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-mono border bg-slate-800/40 text-slate-500 border-slate-800 hover:text-slate-300"
+                                title={
+                                  t.entry_grade || t.execution_grade || t.management_grade
+                                    ? `Legacy Grade: ${t.entry_grade || '—'}/${t.execution_grade || '—'}/${t.management_grade || '—'}`
+                                    : 'Score Process checklist'
+                                }
                               >
-                                <Show when={hasAny} fallback={<span>—</span>}>
-                                  <span class="font-bold">{overall || '?'}</span>
-                                  <span class="opacity-80">({sub})</span>
-                                </Show>
+                                {classifyTradeProcess(t) === 'clean'
+                                  ? 'Leg. A/B'
+                                  : classifyTradeProcess(t) === 'violation'
+                                    ? 'Violation'
+                                    : '—'}
                               </button>
-                            );
-                          })()}
+                            }
+                          >
+                            <button
+                              type="button"
+                              onClick={() => openNoteEditor(t)}
+                              class={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-mono font-bold border transition-colors ${
+                                t.process_score! * 5 >= t.process_max! * 4
+                                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                  : 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+                              }`}
+                              title={`Process Score: ${t.process_score}/${t.process_max} (${Math.round((t.process_score! / t.process_max!) * 100)}%)`}
+                            >
+                              {t.process_score}/{t.process_max}
+                            </button>
+                          </Show>
+                        </td>
+                      </Show>
+                      <Show when={isColVisible('exit_score')}>
+                        <td class="py-2 px-2">
+                          <Show
+                            when={t.exit_score != null && t.exit_max != null && t.exit_max > 0}
+                            fallback={
+                              <button
+                                type="button"
+                                onClick={() => openNoteEditor(t)}
+                                class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-mono border bg-slate-800/40 text-slate-500 border-slate-800 hover:text-slate-300"
+                                title="Score Exit checklist"
+                              >
+                                —
+                              </button>
+                            }
+                          >
+                            <button
+                              type="button"
+                              onClick={() => openNoteEditor(t)}
+                              class={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-mono font-bold border transition-colors ${
+                                t.exit_score! >= t.exit_max!
+                                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                  : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                              }`}
+                              title={`Exit Score: ${t.exit_score}/${t.exit_max} (${t.exit_score! >= t.exit_max! ? 'Clean Exit' : 'Exit Leak'})`}
+                            >
+                              {t.exit_score}/{t.exit_max}
+                            </button>
+                          </Show>
+                        </td>
+                      </Show>
+                      <Show when={isColVisible('capture_ratio')}>
+                        <td class="py-2 px-2 text-right font-mono text-[11px] font-semibold">
+                          <Show
+                            when={t.capture_ratio_pct != null && t.capture_band !== 'loss'}
+                            fallback={<span class="text-slate-500">—</span>}
+                          >
+                            <span
+                              class={
+                                t.capture_band === 'leak' || t.capture_band === 'reversal' || (t.capture_ratio_pct ?? 0) < 40
+                                  ? 'text-rose-400'
+                                  : (t.capture_ratio_pct ?? 0) >= 65
+                                    ? 'text-emerald-400'
+                                    : 'text-amber-300'
+                              }
+                            >
+                              {t.capture_ratio_pct!.toFixed(0)}%
+                            </span>
+                          </Show>
+                        </td>
+                      </Show>
+                      <Show when={isColVisible('left_on_table')}>
+                        <td class="py-2 px-2 text-right font-mono text-[11px] text-amber-300">
+                          {(t.left_on_table_r ?? 0) > 0 ? `${t.left_on_table_r!.toFixed(2)}R` : '—'}
                         </td>
                       </Show>
                       <Show when={isColVisible('journal')}>
@@ -1328,24 +1729,27 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
       <Show when={activeTab() === 'playbook'}>
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div class="bg-slate-950/60 border border-slate-800 rounded-xl p-4 space-y-3">
-            <h4 class="text-xs font-bold uppercase tracking-wider text-blue-400">Grade Breakdown</h4>
+            <h4 class="text-xs font-bold uppercase tracking-wider text-blue-400">
+              Process &amp; Exit Score Breakdown
+            </h4>
             <Show
-              when={gradeAnalytics().length > 0}
-              fallback={<p class="text-xs text-slate-500 py-4 text-center">No fully graded trades yet. Rate Entry, Execution &amp; Management in Journal.</p>}
+              when={processExitAnalytics().processRows.length > 0 || processExitAnalytics().exitRows.length > 0}
+              fallback={<p class="text-xs text-slate-500 py-4 text-center">No scored trades yet. Complete Process &amp; Exit checklists in Journal.</p>}
             >
               <div class="space-y-1.5">
-                <For each={gradeAnalytics()}>
+                <For each={processExitAnalytics().processRows}>
                   {(row) => {
                     const wr = (row.won / Math.max(1, row.trades)) * 100;
                     const expR = row.totalR / Math.max(1, row.trades);
                     return (
                       <button
-                        onClick={() => { setGradeFilter(row.grade); setActiveTab('history'); setPage(1); }}
+                        type="button"
+                        onClick={() => { setProcessFilter(row.key); setActiveTab('history'); setPage(1); }}
                         class="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-slate-900/80 hover:bg-slate-800 border border-slate-800 text-xs transition-colors"
                       >
                         <div class="text-left flex items-center gap-2.5">
-                          <span class={`px-2 py-0.5 rounded font-mono font-bold border text-[11px] ${gradeBadgeClass(row.grade)}`}>
-                            {row.grade}
+                          <span class={`px-2 py-0.5 rounded font-mono font-bold border text-[10px] ${row.badgeClass}`}>
+                            {row.badge}
                           </span>
                           <div class="text-[10px] text-slate-400 font-mono">
                             {row.trades} {row.trades === 1 ? 'trade' : 'trades'} • WR {wr.toFixed(0)}% • Exp {expR >= 0 ? '+' : ''}{expR.toFixed(2)}R
@@ -1359,6 +1763,39 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
                     );
                   }}
                 </For>
+
+                <Show when={processExitAnalytics().exitRows.length > 0}>
+                  <div class="pt-2 mt-2 border-t border-slate-800/80 space-y-1.5">
+                    <div class="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                      Exit Execution
+                    </div>
+                    <For each={processExitAnalytics().exitRows}>
+                      {(row) => {
+                        const wr = (row.won / Math.max(1, row.trades)) * 100;
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => { setProcessFilter(row.key); setActiveTab('history'); setPage(1); }}
+                            class="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-slate-900/80 hover:bg-slate-800 border border-slate-800 text-xs transition-colors"
+                          >
+                            <div class="text-left flex items-center gap-2.5">
+                              <span class={`px-2 py-0.5 rounded font-mono font-bold border text-[10px] ${row.badgeClass}`}>
+                                {row.badge}
+                              </span>
+                              <div class="text-[10px] text-slate-400 font-mono">
+                                {row.trades} {row.trades === 1 ? 'trade' : 'trades'} • WR {wr.toFixed(0)}% • Left {row.leftOnTableR.toFixed(2)}R
+                              </div>
+                            </div>
+                            <div class="text-right font-mono">
+                              <div class={`font-bold ${row.totalR >= 0 ? 'text-purple-300' : 'text-rose-400'}`}>{row.totalR >= 0 ? '+' : ''}{row.totalR.toFixed(2)}R</div>
+                              <div class={`text-[10px] ${row.totalProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{row.totalProfit >= 0 ? '+$' : '-$'}{Math.abs(row.totalProfit).toFixed(2)}</div>
+                            </div>
+                          </button>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </Show>
               </div>
             </Show>
           </div>
@@ -1539,70 +1976,394 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
             aria-labelledby={tradeDialogTitleId}
             {...({ closedby: 'any' } as Record<string, string>)}
             onClose={() => setEditingTrade(null)}
-            class="m-auto p-0 bg-transparent border-0 w-[calc(100%-2rem)] max-w-7xl backdrop:bg-black/75 backdrop:backdrop-blur-sm"
+            class="m-auto p-0 bg-transparent border-0 w-[calc(100%-2rem)] max-w-[1440px] backdrop:bg-black/75 backdrop:backdrop-blur-sm"
           >
-            <div class="bg-slate-900 border border-slate-700 rounded-2xl p-5 w-full max-h-[92vh] overflow-y-auto shadow-2xl space-y-4">
-              <div class="flex items-center justify-between border-b border-slate-800 pb-3">
-                <div>
+            <div class="bg-slate-900 border border-slate-700 rounded-2xl p-4 w-full h-[92vh] max-h-[92vh] flex flex-col overflow-y-auto lg:overflow-hidden shadow-2xl gap-3">
+              <div class="shrink-0 flex items-center justify-between border-b border-slate-800 pb-2.5">
+                <div class="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
                   <h1 id={tradeDialogTitleId} class="text-sm font-bold text-white">Trade Review &amp; Journal — #{t().ticket}</h1>
                   <p class="text-[11px] text-slate-400 font-mono">
                     {t().symbol} • {t().type === 0 ? 'BUY' : 'SELL'} • {t().volume.toFixed(2)} lots • Entry {t().open_price} → Exit {t().price} • {t().r_multiple >= 0 ? '+' : ''}{t().r_multiple.toFixed(2)}R
                   </p>
                 </div>
-                <button type="button" onClick={() => tradeDialogRef?.close()} aria-label="Close" class="text-slate-400 hover:text-white">
+                <button type="button" onClick={() => tradeDialogRef?.close()} aria-label="Close" class="text-slate-400 hover:text-white p-1">
                   <X size={16} />
                 </button>
               </div>
-              <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
-                <div class="lg:col-span-8 flex flex-col">
+              <div class="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-4 lg:overflow-hidden">
+                <div class="lg:col-span-8 min-h-0 flex flex-col">
                   <TradeChartGrid trade={t()} />
                 </div>
-                <div class="lg:col-span-4 space-y-3 text-xs">
-                <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-2.5">
-                  <div class="flex items-center justify-between">
-                    <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Trade Grading</span>
-                    {(() => {
-                      const overall = computeOverallGrade(entryGrade(), executionGrade(), managementGrade());
-                      return (
-                        <span class={`px-2 py-0.5 rounded text-[11px] font-mono font-bold border ${gradeBadgeClass(overall)}`}>
-                          {overall ? `Overall: ${overall}` : 'Overall: —'}
-                        </span>
-                      );
-                    })()}
+                <div class="lg:col-span-4 min-h-0 flex flex-col text-xs">
+                  <div class="flex-1 min-h-0 lg:overflow-y-auto lg:pr-1.5 space-y-2.5">
+                <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-2.5 space-y-2">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      Process &amp; Exit Checklists
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setManageCriteriaMode(!manageCriteriaMode());
+                        setEditingCriterionId(null);
+                      }}
+                      class={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium border transition-colors ${
+                        manageCriteriaMode()
+                          ? 'bg-blue-500/20 text-blue-300 border-blue-500/40'
+                          : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-white'
+                      }`}
+                    >
+                      <Pencil size={10} />
+                      <span>{manageCriteriaMode() ? 'Done' : 'Manage Checklists'}</span>
+                    </button>
                   </div>
-                  <div class="space-y-2">
-                    <For each={[
-                      { label: 'Entry', value: entryGrade, setter: setEntryGrade },
-                      { label: 'Execution', value: executionGrade, setter: setExecutionGrade },
-                      { label: 'Position Mgmt', value: managementGrade, setter: setManagementGrade },
-                    ]}>
-                      {(dim) => (
-                        <div class="flex items-center justify-between gap-2">
-                          <span class="text-slate-300">{dim.label}</span>
-                          <div class="flex items-center gap-1">
-                            <For each={GRADE_OPTIONS}>
-                              {(g) => {
-                                const active = () => dim.value() === g;
-                                return (
+
+                  {/* Process Score Checklist (compact toggle pills) */}
+                  <div class="space-y-1">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                        Process (&ge;80% Clean)
+                      </span>
+                      <div class="flex items-center gap-1.5">
+                        <Show
+                          when={processScoreSummary().scored}
+                          fallback={
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => markZeroChecks('process')}
+                                class="text-[10px] text-slate-500 hover:text-slate-300"
+                                title="Explicitly mark 0 passed"
+                              >
+                                Mark 0/{processCriteria().length}
+                              </button>
+                              <span class="px-1.5 py-0.5 rounded text-[10px] font-mono border bg-slate-800/70 text-slate-400 border-slate-700">
+                                Unscored
+                              </span>
+                            </>
+                          }
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setProcessChecks(null);
+                              setProcessChecksDirty(true);
+                            }}
+                            class="text-[10px] text-slate-500 hover:text-rose-300"
+                          >
+                            Clear
+                          </button>
+                          <span
+                            class={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold border ${
+                              processScoreSummary().isClean
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                : 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+                            }`}
+                          >
+                            {processScoreSummary().score}/{processScoreSummary().max}{' '}
+                            {processScoreSummary().isClean ? 'Clean' : 'Violation'}
+                          </span>
+                        </Show>
+                      </div>
+                    </div>
+
+                    <div class="flex flex-wrap gap-1">
+                      <For each={processCriteria()}>
+                        {(c) => {
+                          const checked = () => Boolean(processChecks()?.[c.id]);
+                          return (
+                            <Show
+                              when={editingCriterionId() === c.id}
+                              fallback={
+                                <div
+                                  class={`inline-flex items-center rounded-md border text-[11px] transition-colors ${
+                                    checked()
+                                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                                      : 'bg-slate-900/80 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                                  }`}
+                                >
                                   <button
                                     type="button"
-                                    onClick={() => dim.setter(active() ? '' : g)}
-                                    class={`w-7 h-6 rounded-md font-mono font-bold text-[11px] border transition-colors ${
-                                      active()
-                                        ? gradeBadgeClass(g)
-                                        : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-white'
-                                    }`}
+                                    onClick={() => toggleCriterionCheck('process', c.id)}
+                                    title={c.description || c.name}
+                                    aria-pressed={checked()}
+                                    class="inline-flex items-center gap-1 px-2 py-0.5 font-medium"
                                   >
-                                    {g}
+                                    <span
+                                      class={`w-3 h-3 rounded-sm flex items-center justify-center border shrink-0 ${
+                                        checked()
+                                          ? 'bg-emerald-500 border-emerald-400 text-slate-950'
+                                          : 'bg-slate-950 border-slate-700 text-transparent'
+                                      }`}
+                                    >
+                                      <Check size={9} />
+                                    </span>
+                                    <span>{c.name}</span>
                                   </button>
-                                );
-                              }}
-                            </For>
-                          </div>
-                        </div>
-                      )}
-                    </For>
+                                  <Show when={manageCriteriaMode()}>
+                                    <button
+                                      type="button"
+                                      onClick={() => startEditingCriterion(c)}
+                                      class="px-1 py-0.5 text-slate-400 hover:text-blue-400 border-l border-slate-800/80"
+                                      title="Edit criterion"
+                                    >
+                                      <Pencil size={10} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => archiveCriterion(c)}
+                                      class="px-1 py-0.5 text-slate-400 hover:text-rose-400 border-l border-slate-800/80"
+                                      title="Archive criterion"
+                                    >
+                                      <Trash2 size={10} />
+                                    </button>
+                                  </Show>
+                                </div>
+                              }
+                            >
+                              <div class="w-full p-2 rounded-lg bg-slate-900 border border-blue-500/40 space-y-1.5">
+                                <input
+                                  type="text"
+                                  value={editCriterionName()}
+                                  onInput={(e) => setEditCriterionName(e.currentTarget.value)}
+                                  class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-white"
+                                />
+                                <input
+                                  type="text"
+                                  placeholder="Tooltip question..."
+                                  value={editCriterionDesc()}
+                                  onInput={(e) => setEditCriterionDesc(e.currentTarget.value)}
+                                  class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-[11px] text-slate-300"
+                                />
+                                <div class="flex justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingCriterionId(null)}
+                                    class="px-2 py-1 rounded bg-slate-800 text-slate-300 text-[10px]"
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={savingCriterion() || !editCriterionName().trim()}
+                                    onClick={() => saveCriterionEdit(c)}
+                                    class="px-2 py-1 rounded bg-blue-600 text-white text-[10px] font-semibold disabled:opacity-50"
+                                  >
+                                    Save
+                                  </button>
+                                </div>
+                              </div>
+                            </Show>
+                          );
+                        }}
+                      </For>
+                    </div>
                   </div>
+
+                  {/* Exit Score Checklist (compact toggle pills) */}
+                  <div class="pt-1.5 border-t border-slate-800/80 space-y-1">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                        Exit (100% Clean Exit)
+                      </span>
+                      <div class="flex items-center gap-1.5">
+                        <Show
+                          when={exitScoreSummary().scored}
+                          fallback={
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => markZeroChecks('exit')}
+                                class="text-[10px] text-slate-500 hover:text-slate-300"
+                                title="Explicitly mark 0 passed"
+                              >
+                                Mark 0/{exitCriteria().length}
+                              </button>
+                              <span class="px-1.5 py-0.5 rounded text-[10px] font-mono border bg-slate-800/70 text-slate-400 border-slate-700">
+                                Unscored
+                              </span>
+                            </>
+                          }
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setExitChecks(null);
+                              setExitChecksDirty(true);
+                            }}
+                            class="text-[10px] text-slate-500 hover:text-rose-300"
+                          >
+                            Clear
+                          </button>
+                          <span
+                            class={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold border ${
+                              exitScoreSummary().isClean
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                            }`}
+                          >
+                            {exitScoreSummary().score}/{exitScoreSummary().max}{' '}
+                            {exitScoreSummary().isClean ? 'Clean Exit' : 'Exit Leak'}
+                          </span>
+                        </Show>
+                      </div>
+                    </div>
+
+                    <div class="flex flex-wrap gap-1">
+                      <For each={exitCriteria()}>
+                        {(c) => {
+                          const checked = () => Boolean(exitChecks()?.[c.id]);
+                          return (
+                            <Show
+                              when={editingCriterionId() === c.id}
+                              fallback={
+                                <div
+                                  class={`inline-flex items-center rounded-md border text-[11px] transition-colors ${
+                                    checked()
+                                      ? 'bg-sky-500/15 border-sky-500/40 text-sky-200'
+                                      : 'bg-slate-900/80 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                                  }`}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleCriterionCheck('exit', c.id)}
+                                    title={c.description || c.name}
+                                    aria-pressed={checked()}
+                                    class="inline-flex items-center gap-1 px-2 py-0.5 font-medium"
+                                  >
+                                    <span
+                                      class={`w-3 h-3 rounded-sm flex items-center justify-center border shrink-0 ${
+                                        checked()
+                                          ? 'bg-sky-500 border-sky-400 text-slate-950'
+                                          : 'bg-slate-950 border-slate-700 text-transparent'
+                                      }`}
+                                    >
+                                      <Check size={9} />
+                                    </span>
+                                    <span>{c.name}</span>
+                                  </button>
+                                  <Show when={manageCriteriaMode()}>
+                                    <button
+                                      type="button"
+                                      onClick={() => startEditingCriterion(c)}
+                                      class="px-1 py-0.5 text-slate-400 hover:text-blue-400 border-l border-slate-800/80"
+                                      title="Edit criterion"
+                                    >
+                                      <Pencil size={10} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => archiveCriterion(c)}
+                                      class="px-1 py-0.5 text-slate-400 hover:text-rose-400 border-l border-slate-800/80"
+                                      title="Archive criterion"
+                                    >
+                                      <Trash2 size={10} />
+                                    </button>
+                                  </Show>
+                                </div>
+                              }
+                            >
+                              <div class="w-full p-2 rounded-lg bg-slate-900 border border-blue-500/40 space-y-1.5">
+                                <input
+                                  type="text"
+                                  value={editCriterionName()}
+                                  onInput={(e) => setEditCriterionName(e.currentTarget.value)}
+                                  class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-white"
+                                />
+                                <input
+                                  type="text"
+                                  placeholder="Tooltip question..."
+                                  value={editCriterionDesc()}
+                                  onInput={(e) => setEditCriterionDesc(e.currentTarget.value)}
+                                  class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-[11px] text-slate-300"
+                                />
+                                <div class="flex justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingCriterionId(null)}
+                                    class="px-2 py-1 rounded bg-slate-800 text-slate-300 text-[10px]"
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={savingCriterion() || !editCriterionName().trim()}
+                                    onClick={() => saveCriterionEdit(c)}
+                                    class="px-2 py-1 rounded bg-blue-600 text-white text-[10px] font-semibold disabled:opacity-50"
+                                  >
+                                    Save
+                                  </button>
+                                </div>
+                              </div>
+                            </Show>
+                          );
+                        }}
+                      </For>
+                    </div>
+                  </div>
+
+                  {/* Inline Add New Criterion in Manage Mode */}
+                  <Show when={manageCriteriaMode()}>
+                    <div class="pt-2 border-t border-slate-800/80 space-y-1.5">
+                      <Show when={criteriaError()}>
+                        {(err) => (
+                          <p class="text-[10px] text-rose-400 bg-rose-500/10 border border-rose-500/25 rounded px-2 py-1">
+                            {err()}
+                          </p>
+                        )}
+                      </Show>
+                      <div class="flex items-center gap-1.5 text-[10px]">
+                        <span class="text-slate-400 font-semibold">Add Item:</span>
+                        <button
+                          type="button"
+                          onClick={() => setNewCriterionKind('process')}
+                          class={`px-2 py-0.5 rounded border ${
+                            newCriterionKind() === 'process'
+                              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                              : 'bg-slate-900 text-slate-400 border-slate-800'
+                          }`}
+                        >
+                          Process
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setNewCriterionKind('exit')}
+                          class={`px-2 py-0.5 rounded border ${
+                            newCriterionKind() === 'exit'
+                              ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+                              : 'bg-slate-900 text-slate-400 border-slate-800'
+                          }`}
+                        >
+                          Exit
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        placeholder="Criterion label..."
+                        value={newCriterionName()}
+                        onInput={(e) => setNewCriterionName(e.currentTarget.value)}
+                        class="w-full bg-slate-900 border border-slate-800 rounded px-2.5 py-1 text-xs text-white focus:outline-none focus:border-blue-500"
+                      />
+                      <div class="flex gap-1.5">
+                        <input
+                          type="text"
+                          placeholder="Tooltip question (optional)..."
+                          value={newCriterionDesc()}
+                          onInput={(e) => setNewCriterionDesc(e.currentTarget.value)}
+                          class="flex-1 bg-slate-900 border border-slate-800 rounded px-2.5 py-1 text-[11px] text-slate-300 focus:outline-none focus:border-blue-500"
+                        />
+                        <button
+                          type="button"
+                          disabled={savingCriterion() || !newCriterionName().trim()}
+                          onClick={addCriterion}
+                          class="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-[11px] font-semibold"
+                        >
+                          <Plus size={12} />
+                          <span>Add</span>
+                        </button>
+                      </div>
+                    </div>
+                  </Show>
                 </div>
                 {(() => {
                   const renderInlineTagEditor = (kind: ReviewTagKind) => {
@@ -1716,34 +2477,36 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
 
                   return (
                     <>
-                      <div>
-                        <div class="flex items-center justify-between mb-1">
-                          <label class="text-slate-400">Setup Tag</label>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setManageTagsMode(!manageTagsMode());
-                              setEditingTagId(null);
-                            }}
-                            class={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-medium border transition-colors ${
-                              manageTagsMode()
-                                ? 'bg-blue-500/20 text-blue-300 border-blue-500/40'
-                                : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-white'
-                            }`}
-                          >
-                            <Pencil size={10} />
-                            <span>{manageTagsMode() ? 'Done Managing' : 'Manage Tags'}</span>
-                          </button>
+                      <div class="space-y-1">
+                        <div class="flex items-center justify-between gap-2">
+                          <label class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Setup</label>
+                          <div class="flex items-center gap-1.5 flex-1 justify-end">
+                            <input
+                              type="text"
+                              placeholder="Custom setup..."
+                              value={setupTag()}
+                              onInput={(e) => setSetupTag(e.currentTarget.value)}
+                              class="w-36 bg-slate-950 border border-slate-800 rounded px-2 py-0.5 text-[11px] text-slate-200 focus:outline-none focus:border-blue-500"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setManageTagsMode(!manageTagsMode());
+                                setEditingTagId(null);
+                              }}
+                              class={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium border transition-colors shrink-0 ${
+                                manageTagsMode()
+                                  ? 'bg-blue-500/20 text-blue-300 border-blue-500/40'
+                                  : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-white'
+                              }`}
+                            >
+                              <Pencil size={10} />
+                              <span>{manageTagsMode() ? 'Done' : 'Manage'}</span>
+                            </button>
+                          </div>
                         </div>
-                        <input
-                          type="text"
-                          placeholder="e.g. London Breakout, Pullback EMA20"
-                          value={setupTag()}
-                          onInput={(e) => setSetupTag(e.currentTarget.value)}
-                          class="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-200 focus:outline-none focus:border-blue-500"
-                        />
                         <Show when={setupLibraryTags().length > 0}>
-                          <div class="flex flex-wrap gap-1.5 mt-1.5">
+                          <div class="flex flex-wrap gap-1">
                             <For each={setupLibraryTags()}>
                               {(tag) =>
                                 renderLibraryChip(
@@ -1759,9 +2522,18 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
                         {renderInlineTagEditor('setup')}
                       </div>
 
-                      <div>
-                        <label class="block text-slate-400 mb-1">Exit Tag</label>
-                        <div class="flex flex-wrap gap-1.5 mb-1.5">
+                      <div class="space-y-1">
+                        <div class="flex items-center justify-between gap-2">
+                          <label class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Exit</label>
+                          <input
+                            type="text"
+                            placeholder="Custom exit..."
+                            value={exitTag()}
+                            onInput={(e) => setExitTag(e.currentTarget.value)}
+                            class="w-36 bg-slate-950 border border-slate-800 rounded px-2 py-0.5 text-[11px] text-slate-200 focus:outline-none focus:border-blue-500"
+                          />
+                        </div>
+                        <div class="flex flex-wrap gap-1">
                           <For each={exitLibraryTags()}>
                             {(tag) =>
                               renderLibraryChip(
@@ -1773,19 +2545,12 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
                             }
                           </For>
                         </div>
-                        <input
-                          type="text"
-                          placeholder="Or custom exit reason..."
-                          value={exitTag()}
-                          onInput={(e) => setExitTag(e.currentTarget.value)}
-                          class="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-slate-200 focus:outline-none focus:border-blue-500"
-                        />
                         {renderInlineTagEditor('exit')}
                       </div>
 
-                      <div class="space-y-2">
+                      <div class="space-y-1.5">
                         <div class="flex items-center justify-between">
-                          <label class="text-slate-400">Mistake Tags</label>
+                          <label class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Mistake Tags</label>
                           <Show when={mistakeTags().length > 0}>
                             <button
                               type="button"
@@ -1803,8 +2568,8 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
                         ]}>
                           {(g) => (
                             <div class="space-y-1">
-                              <span class="block text-[10px] uppercase tracking-wider text-slate-500">{g.group}</span>
-                              <div class="flex flex-wrap gap-1.5">
+                              <span class="block text-[9px] uppercase tracking-wider text-slate-500">{g.group}</span>
+                              <div class="flex flex-wrap gap-1">
                                 <For each={g.tags()}>
                                   {(tag) =>
                                     renderLibraryChip(
@@ -1821,7 +2586,7 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
                         </For>
 
                         <Show when={mistakeTags().some((t) => !reviewTags().some((rt) => rt.kind === 'mistake' && rt.name.toLowerCase() === t.toLowerCase()))}>
-                          <div class="flex flex-wrap gap-1.5 pt-0.5">
+                          <div class="flex flex-wrap gap-1 pt-0.5">
                             <For each={mistakeTags().filter((t) => !reviewTags().some((rt) => rt.kind === 'mistake' && rt.name.toLowerCase() === t.toLowerCase()))}>
                               {(customTag) => (
                                 <button
@@ -1839,7 +2604,7 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
 
                         {renderInlineTagEditor('mistake')}
 
-                        <div class="flex flex-wrap items-center gap-1.5">
+                        <div class="flex flex-wrap items-center gap-1">
                           <input
                             type="text"
                             placeholder="Add custom mistake tag..."
@@ -1852,13 +2617,13 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
                                 addCustomMistakeTag();
                               }
                             }}
-                            class="flex-1 min-w-[140px] bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-slate-200 focus:outline-none focus:border-blue-500"
+                            class="flex-1 min-w-[120px] bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-slate-200 focus:outline-none focus:border-blue-500"
                           />
-                          <div class="inline-flex rounded-lg bg-slate-950 border border-slate-800 p-0.5 text-[10px]">
+                          <div class="inline-flex rounded bg-slate-950 border border-slate-800 p-0.5 text-[10px]">
                             <button
                               type="button"
                               onClick={() => setCustomMistakeCategory('entry')}
-                              class={`px-2 py-1 rounded-md font-medium transition-colors ${
+                              class={`px-1.5 py-0.5 rounded font-medium transition-colors ${
                                 customMistakeCategory() === 'entry'
                                   ? 'bg-rose-500/20 text-rose-300'
                                   : 'text-slate-400 hover:text-white'
@@ -1869,7 +2634,7 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
                             <button
                               type="button"
                               onClick={() => setCustomMistakeCategory('exit_mgmt')}
-                              class={`px-2 py-1 rounded-md font-medium transition-colors ${
+                              class={`px-1.5 py-0.5 rounded font-medium transition-colors ${
                                 customMistakeCategory() === 'exit_mgmt'
                                   ? 'bg-rose-500/20 text-rose-300'
                                   : 'text-slate-400 hover:text-white'
@@ -1881,7 +2646,7 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
                           <button
                             type="button"
                             onClick={addCustomMistakeTag}
-                            class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium border border-slate-700"
+                            class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-medium border border-slate-700"
                           >
                             + Add
                           </button>
@@ -1891,34 +2656,129 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
                   );
                 })()}
                 <div>
-                  <label class="block text-slate-400 mb-1">Journal Notes</label>
+                  <label class="block text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1">Journal Notes</label>
                   <textarea
-                    rows={4}
+                    rows={2}
                     placeholder="Why did I enter? What did I learn?"
                     value={noteText()}
                     onInput={(e) => setNoteText(e.currentTarget.value)}
-                    class="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-200 focus:outline-none focus:border-blue-500"
+                    class="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-slate-200 text-xs focus:outline-none focus:border-blue-500"
                   />
                 </div>
                 <div class="bg-slate-950/70 border border-slate-800 rounded-xl overflow-hidden">
                   <button
                     type="button"
+                    aria-expanded={structuralMfeOpen()}
+                    onClick={() => setStructuralMfeOpen(!structuralMfeOpen())}
+                    class="w-full flex items-center justify-between gap-2 px-2.5 py-2 text-left hover:bg-slate-900/60 transition-colors"
+                  >
+                    <span class="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400 shrink-0">
+                      <Show when={potentialMfeInput().trim().length > 0}>
+                        <span class="w-1.5 h-1.5 rounded-full bg-cyan-400" />
+                      </Show>
+                      <span>Structural MFE</span>
+                    </span>
+                    <Show when={liveCapturePreview()}>
+                      {(cap) => (
+                        <span class="inline-flex items-center gap-1.5 text-[10px] font-mono truncate">
+                          <span class="text-cyan-300">Eff {cap().effectiveMfeR.toFixed(2)}R</span>
+                          <span class="text-slate-600">·</span>
+                          <span
+                            class={
+                              cap().captureBand === 'ideal' || cap().captureBand === 'above'
+                                ? 'text-emerald-300 font-bold'
+                                : cap().captureBand === 'leak' || cap().captureBand === 'reversal'
+                                  ? 'text-rose-400 font-bold'
+                                  : 'text-slate-300'
+                            }
+                          >
+                            {cap().captureRatioPct !== null && cap().captureBand !== 'loss'
+                              ? `Capture ${cap().captureRatioPct!.toFixed(0)}%`
+                              : 'Capture —'}
+                          </span>
+                          <span class="text-slate-600">·</span>
+                          <span class="text-amber-300">Left {cap().leftOnTableR.toFixed(2)}R</span>
+                          <span class="text-slate-500 ml-0.5">{structuralMfeOpen() ? '▴' : '▾'}</span>
+                        </span>
+                      )}
+                    </Show>
+                  </button>
+
+                  <Show when={structuralMfeOpen()}>
+                    <div class="px-2.5 pb-2.5 pt-1.5 space-y-2 border-t border-slate-800/70">
+                      <div class="grid grid-cols-3 gap-1.5 text-[10px] font-mono">
+                        <div class="bg-slate-900/70 border border-slate-800 rounded-lg px-2 py-1">
+                          <div class="text-slate-500">Intra MFE</div>
+                          <div class="text-cyan-300 font-semibold">+{(t().mfe_r ?? 0).toFixed(2)}R</div>
+                        </div>
+                        <div class="bg-slate-900/70 border border-slate-800 rounded-lg px-2 py-1" title="60m post-exit M1/M5 scan with initial SL intact">
+                          <div class="text-slate-500">Post-Exit 60m</div>
+                          <div class="text-sky-300 font-semibold">+{(t().post_exit_mfe_r ?? 0).toFixed(2)}R</div>
+                        </div>
+                        <div class="bg-slate-900/70 border border-slate-800 rounded-lg px-2 py-1">
+                          <div class="text-slate-500">Left on Table</div>
+                          <div class="text-amber-300 font-semibold">
+                            {(liveCapturePreview()?.leftOnTableR ?? 0).toFixed(2)}R
+                          </div>
+                        </div>
+                      </div>
+
+                      <div class="space-y-1">
+                        <div class="flex items-center justify-between">
+                          <label for="potential-mfe-input" class="text-[10px] text-slate-400">
+                            Manual Structural MFE (R)
+                          </label>
+                          <Show when={potentialMfeInput().trim().length > 0}>
+                            <button
+                              type="button"
+                              onClick={() => setPotentialMfeInput('')}
+                              class="text-[10px] text-amber-400 hover:text-amber-300"
+                            >
+                              Reset to Auto
+                            </button>
+                          </Show>
+                        </div>
+                        <input
+                          id="potential-mfe-input"
+                          type="number"
+                          step="any"
+                          min="0"
+                          placeholder={`Auto: ${Math.max(t().mfe_r ?? 0, t().post_exit_mfe_r ?? 0).toFixed(2)}R`}
+                          value={potentialMfeInput()}
+                          onInput={(e) => setPotentialMfeInput(e.currentTarget.value)}
+                          class={`w-full bg-slate-900 border rounded-lg px-2.5 py-1 text-slate-200 font-mono text-xs focus:outline-none ${
+                            potentialMfeValidation().error
+                              ? 'border-rose-500 focus:border-rose-400'
+                              : 'border-slate-800 focus:border-cyan-500'
+                          }`}
+                        />
+                        <Show when={potentialMfeValidation().error}>
+                          {(err) => <p class="text-[10px] text-rose-400">{err()}</p>}
+                        </Show>
+                      </div>
+                    </div>
+                  </Show>
+                </div>
+
+                <div class="bg-slate-950/70 border border-slate-800 rounded-xl overflow-hidden">
+                  <button
+                    type="button"
                     aria-expanded={initialSlOpen()}
                     onClick={() => setInitialSlOpen(!initialSlOpen())}
-                    class="w-full flex items-center justify-between px-3 py-2 text-left hover:bg-slate-900/60 transition-colors"
+                    class="w-full flex items-center justify-between px-2.5 py-2 text-left hover:bg-slate-900/60 transition-colors"
                   >
-                    <span class="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    <span class="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                       <Show when={initialSlInput().trim().length > 0}>
                         <span class="w-1.5 h-1.5 rounded-full bg-amber-400" />
                       </Show>
                       <span>Initial SL Override (1R)</span>
                     </span>
                     <span class="text-[10px] font-mono text-slate-500">
-                      {initialSlOpen() ? 'Hide' : `$${(t().risk_r || 0).toFixed(2)} ▾`}
+                      {initialSlOpen() ? 'Hide ▴' : `$${(t().risk_r || 0).toFixed(2)} ▾`}
                     </span>
                   </button>
                   <Show when={initialSlOpen()}>
-                    <div class="px-3 pb-3 pt-1 space-y-2 border-t border-slate-800/70">
+                    <div class="px-2.5 pb-2.5 pt-1 space-y-2 border-t border-slate-800/70">
                       <div class="flex items-center justify-between">
                         <label for="initial-sl-input" class="text-[10px] text-slate-400">
                           Initial Stop Loss Price
@@ -1940,7 +2800,7 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
                         placeholder={t().sl > 0 ? `MT5 final SL: ${t().sl}` : 'Enter initial SL price...'}
                         value={initialSlInput()}
                         onInput={(e) => setInitialSlInput(e.currentTarget.value)}
-                        class={`w-full bg-slate-900 border rounded-lg px-2.5 py-1.5 text-slate-200 font-mono text-xs focus:outline-none ${
+                        class={`w-full bg-slate-900 border rounded-lg px-2.5 py-1 text-slate-200 font-mono text-xs focus:outline-none ${
                           initialSlValidation().error
                             ? 'border-rose-500 focus:border-rose-400'
                             : 'border-slate-800 focus:border-amber-500'
@@ -1966,24 +2826,25 @@ export const TradesTable: Component<TradesTableProps> = (props) => {
                     </div>
                   </Show>
                 </div>
-              </div>
-              </div>
-              <div class="flex justify-end gap-2 pt-2 border-t border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => tradeDialogRef?.close()}
-                  class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={saveNote}
-                  disabled={savingNote() || Boolean(initialSlValidation().error)}
-                  class="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold disabled:opacity-50"
-                >
-                  {savingNote() ? 'Saving...' : 'Save Note'}
-                </button>
+                  </div>
+                  <div class="shrink-0 flex justify-end gap-2 pt-2.5 mt-2 border-t border-slate-800 bg-slate-900">
+                    <button
+                      type="button"
+                      onClick={() => tradeDialogRef?.close()}
+                      class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={saveNote}
+                      disabled={savingNote() || Boolean(initialSlValidation().error) || Boolean(potentialMfeValidation().error)}
+                      class="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold disabled:opacity-50"
+                    >
+                      {savingNote() ? 'Saving...' : 'Save Note'}
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
           </dialog>

@@ -28,6 +28,11 @@ class MistakeCategory(StrEnum):
     EXIT_MGMT = "exit_mgmt"
 
 
+class CriterionKind(StrEnum):
+    PROCESS = "process"
+    EXIT = "exit"
+
+
 class AccountDict(TypedDict, total=False):
     login: int
     broker: str
@@ -74,6 +79,10 @@ class DealDict(TypedDict, total=False):
     mfe_amount: float
     mae_r: float
     mfe_r: float
+    post_exit_mfe_price: float
+    post_exit_mfe_pips: float
+    post_exit_mfe_amount: float
+    post_exit_mfe_r: float
 
 
 class OpenPositionDict(TypedDict):

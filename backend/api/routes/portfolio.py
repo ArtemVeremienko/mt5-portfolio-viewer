@@ -121,6 +121,13 @@ def get_portfolio(
             t["execution_grade"] = note_obj.get("execution_grade", "")
             t["management_grade"] = note_obj.get("management_grade", "")
             t["initial_sl"] = note_obj.get("initial_sl")
+            t["process_score"] = note_obj.get("process_score")
+            t["process_max"] = note_obj.get("process_max")
+            t["exit_score"] = note_obj.get("exit_score")
+            t["exit_max"] = note_obj.get("exit_max")
+            t["process_checks"] = note_obj.get("process_checks", {})
+            t["exit_checks"] = note_obj.get("exit_checks", {})
+            t["potential_mfe_r"] = note_obj.get("potential_mfe_r")
         else:
             t["note"] = ""
             t["setup_tag"] = ""
@@ -130,6 +137,13 @@ def get_portfolio(
             t["execution_grade"] = ""
             t["management_grade"] = ""
             t["initial_sl"] = None
+            t["process_score"] = None
+            t["process_max"] = None
+            t["exit_score"] = None
+            t["exit_max"] = None
+            t["process_checks"] = {}
+            t["exit_checks"] = {}
+            t["potential_mfe_r"] = None
 
     return {
         "account": account_info,

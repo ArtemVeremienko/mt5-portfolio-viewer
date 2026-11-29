@@ -103,6 +103,14 @@ def test_empty_and_populated_analytics_share_exact_schema_keys() -> None:
     )
     assert set(empty_res.keys()) == set(pop_res.keys())
     assert set(empty_res["stats"].keys()) == set(pop_res["stats"].keys())
+    assert set(empty_res["excursion_stats"].keys()) == set(pop_res["excursion_stats"].keys())
+    assert set(empty_res["audit_stats"].keys()) == set(pop_res["audit_stats"].keys())
+    assert set(empty_res["audit_stats"]["process_matrix"].keys()) == set(
+        pop_res["audit_stats"]["process_matrix"].keys()
+    )
+    assert set(empty_res["audit_stats"]["exit_audit"].keys()) == set(
+        pop_res["audit_stats"]["exit_audit"].keys()
+    )
 
 
 def test_tharp_sqn_rating_boundaries() -> None:

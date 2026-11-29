@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { render } from 'solid-js/web';
-import type { ReviewTag, TradeDeal } from '../types';
+import type { ReviewCriterion, ReviewTag, TradeDeal } from '../types';
 
 const mockTags: ReviewTag[] = [
   { id: 1, name: 'Breakout', kind: 'setup', category: '', is_default: false, created_at: 1700000000, usage_count: 0 },
@@ -18,6 +18,30 @@ vi.mock('../api/tags', () => ({
   createTag: vi.fn(async (payload: Omit<ReviewTag, 'id'>) => ({ id: 99, ...payload })),
   updateTag: (...args: Parameters<typeof updateTagSpy>) => updateTagSpy(...args),
   deleteTag: vi.fn(async () => undefined),
+}));
+
+const mockCriteria: ReviewCriterion[] = [
+  { id: 101, kind: 'process', name: 'Working Space', description: 'Room to target?', sort_order: 1, is_active: true, is_default: true, created_at: 1700000000 },
+  { id: 102, kind: 'process', name: 'Entry, Not Reaction', description: 'Pullback?', sort_order: 2, is_active: true, is_default: true, created_at: 1700000000 },
+  { id: 103, kind: 'process', name: '50% Impulse Rule', description: 'Vector?', sort_order: 3, is_active: true, is_default: true, created_at: 1700000000 },
+  { id: 104, kind: 'process', name: 'Clean Location', description: 'Outside chop?', sort_order: 4, is_active: true, is_default: true, created_at: 1700000000 },
+  { id: 105, kind: 'process', name: 'Session Timing', description: 'Active window?', sort_order: 5, is_active: true, is_default: true, created_at: 1700000000 },
+  { id: 201, kind: 'exit', name: 'Stop Outside Base Buffer', description: 'M5 extreme?', sort_order: 1, is_active: true, is_default: true, created_at: 1700000000 },
+  { id: 202, kind: 'exit', name: 'Structure-Based Exit', description: 'Level exit?', sort_order: 2, is_active: true, is_default: true, created_at: 1700000000 },
+  { id: 203, kind: 'exit', name: 'Volume Discipline', description: 'Held size?', sort_order: 3, is_active: true, is_default: true, created_at: 1700000000 },
+];
+
+vi.mock('../api/criteria', () => ({
+  getCriteria: vi.fn(async () => ({ criteria: mockCriteria })),
+  createCriterion: vi.fn(async (payload: { kind: 'process' | 'exit'; name: string; description?: string }) => ({
+    status: 'ok',
+    criterion: { id: 999, kind: payload.kind, name: payload.name, description: payload.description || '', sort_order: 9, is_active: true, is_default: false, created_at: 1700000000 },
+  })),
+  updateCriterion: vi.fn(async (id: number, payload: Partial<ReviewCriterion>) => ({
+    status: 'ok',
+    criterion: { ...mockCriteria.find((c) => c.id === id)!, ...payload },
+  })),
+  deleteCriterion: vi.fn(async (id: number) => ({ status: 'ok', archived_id: id, kind: 'process', name: '' })),
 }));
 
 const saveTradeNoteSpy = vi.fn(async (_payload: unknown) => ({ status: 'ok' }));
@@ -332,7 +356,7 @@ describe('TradesTable modern web interactions', () => {
     await Promise.resolve();
     expect(getVisibleSymbols()).toEqual(['GBPUSD']);
 
-    // Compose with "losers" + Grade "C" -> only USDJPY
+    // Compose with "losers" + Process "Violation" -> only USDJPY
     const losersBtn = Array.from(container.querySelectorAll('button')).find(
       (b) => b.textContent?.trim().toLowerCase() === 'losers'
     ) as HTMLButtonElement;
@@ -340,22 +364,22 @@ describe('TradesTable modern web interactions', () => {
     await Promise.resolve();
     expect(getVisibleSymbols()).toEqual(['USDJPY', 'AUDUSD']);
 
-    const gradeCBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'C'
+    const violationBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Violation'
     ) as HTMLButtonElement;
-    gradeCBtn.click();
+    violationBtn.click();
     await Promise.resolve();
     expect(getVisibleSymbols()).toEqual(['USDJPY']);
 
-    // Reset grade/outcome and toggle "No Note" off -> all 4 trades visible again
+    // Reset process/outcome and toggle "No Note" off -> all 4 trades visible again
     const allOutcomeBtn = Array.from(container.querySelectorAll('button')).find(
       (b) => b.textContent?.trim().toLowerCase() === 'all'
     ) as HTMLButtonElement;
     allOutcomeBtn.click();
-    const allGradeBtns = Array.from(container.querySelectorAll('button')).filter(
+    const allProcessBtns = Array.from(container.querySelectorAll('button')).filter(
       (b) => b.textContent?.trim() === 'All'
     ) as HTMLButtonElement[];
-    allGradeBtns[allGradeBtns.length - 1]?.click();
+    allProcessBtns[allProcessBtns.length - 1]?.click();
     noNoteBtn!.click();
     await Promise.resolve();
     expect(noNoteBtn!.getAttribute('aria-pressed')).toBe('false');
@@ -368,5 +392,169 @@ describe('TradesTable modern web interactions', () => {
     unreviewedBtn.click();
     await Promise.resolve();
     expect(getVisibleSymbols()).toEqual(['AUDUSD']);
+  });
+
+  it('scores Process/Exit checklists and Structural MFE override in the journal modal', async () => {
+    installDialogPolyfill();
+    dispose = render(
+      () => (
+        <TradesTable
+          openTrades={[]}
+          closedTrades={[makeTrade({ r_multiple: 1.5, mfe_r: 1.6, post_exit_mfe_r: 2.0 })]}
+          mode="r"
+        />
+      ),
+      container
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const reviewBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Log'
+    ) as HTMLButtonElement;
+    reviewBtn.click();
+    await Promise.resolve();
+
+    const dialog = container.querySelector('dialog') as HTMLDialogElement;
+    expect(dialog.textContent).toContain('Process & Exit Checklists');
+    expect(dialog.textContent).toContain('Unscored');
+
+    // Toggle 4 of 5 process checks -> 4/5 Clean
+    for (const label of ['Working Space', 'Entry, Not Reaction', '50% Impulse Rule', 'Clean Location']) {
+      const btn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes(label)
+      ) as HTMLButtonElement;
+      btn.click();
+    }
+    // Toggle 2 of 3 exit checks -> 2/3 Exit Leak
+    for (const label of ['Stop Outside Base Buffer', 'Structure-Based Exit']) {
+      const btn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes(label)
+      ) as HTMLButtonElement;
+      btn.click();
+    }
+    await Promise.resolve();
+
+    expect(dialog.textContent).toContain('4/5 Clean');
+    expect(dialog.textContent).toContain('2/3 Exit Leak');
+
+    // Auto Capture shown in 1-line collapsed Structural MFE summary: 1.5 / 2.0 = 75%
+    expect(dialog.textContent).toContain('Eff 2.00R');
+    expect(dialog.textContent).toContain('Capture 75%');
+    expect(dialog.querySelector('#potential-mfe-input')).toBeNull();
+
+    // Expand Structural MFE section
+    const mfeToggleBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Structural MFE')
+    ) as HTMLButtonElement;
+    expect(mfeToggleBtn).toBeDefined();
+    expect(mfeToggleBtn.getAttribute('aria-expanded')).toBe('false');
+    mfeToggleBtn.click();
+    await Promise.resolve();
+    expect(mfeToggleBtn.getAttribute('aria-expanded')).toBe('true');
+
+    // Set manual Structural MFE (R) = 3.0 -> Capture becomes 50% and Left on Table = 1.50R
+    const mfeInput = dialog.querySelector('#potential-mfe-input') as HTMLInputElement;
+    mfeInput.value = '3';
+    mfeInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await Promise.resolve();
+
+    expect(dialog.textContent).toContain('Capture 50%');
+    expect(dialog.textContent).toContain('1.50R');
+
+    const saveBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Save Note'
+    ) as HTMLButtonElement;
+    saveBtn.click();
+    await Promise.resolve();
+
+    expect(saveTradeNoteSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ticket: 4242,
+        potential_mfe_r: 3,
+        process_checks: { 101: true, 102: true, 103: true, 104: true, 105: false },
+        exit_checks: { 201: true, 202: true, 203: false },
+      })
+    );
+  });
+
+  it('preserves historical Process/Exit score snapshot when editing note after criteria changes and filters Clean Exit from Playbook', async () => {
+    installDialogPolyfill();
+    const trades: TradeDeal[] = [
+      makeTrade({
+        ticket: 7001,
+        symbol: 'EURUSD',
+        process_score: 4,
+        process_max: 5,
+        // Criterion 9999 was archived; 101..104 are active (only 3 active checked, 1 archived checked)
+        process_checks: { '9999': true, '101': true, '102': true, '103': true, '104': false },
+        exit_score: 3,
+        exit_max: 3,
+        exit_checks: { '201': true, '202': true, '203': true },
+      }),
+      makeTrade({
+        ticket: 7002,
+        symbol: 'GBPUSD',
+        process_score: 3,
+        process_max: 5,
+        exit_score: 1,
+        exit_max: 3,
+      }),
+    ];
+
+    dispose = render(
+      () => <TradesTable openTrades={[]} closedTrades={trades} mode="r" />,
+      container
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Open Playbook & Mistakes tab and click Clean Exit (100%)
+    const playbookTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Playbook & Mistakes')
+    ) as HTMLButtonElement;
+    playbookTab.click();
+    await Promise.resolve();
+
+    const cleanExitCard = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Clean Exit')
+    ) as HTMLButtonElement;
+    expect(cleanExitCard).toBeDefined();
+    cleanExitCard.click();
+    await Promise.resolve();
+
+    const visibleSymbols = Array.from(container.querySelectorAll('tbody tr td:first-child')).map((td) =>
+      td.textContent?.trim()
+    );
+    expect(visibleSymbols).toEqual(['EURUSD']);
+
+    // Open Journal Modal for EURUSD (4/5 Clean despite archived criterion)
+    const journalBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.trim() === 'Graded'
+    ) as HTMLButtonElement;
+    journalBtn.click();
+    await Promise.resolve();
+
+    const dialog = container.querySelector('dialog') as HTMLDialogElement;
+    expect(dialog.textContent).toContain('4/5 Clean');
+    expect(dialog.textContent).toContain('3/3 Clean Exit');
+
+    // Edit only note text and save -> must NOT send process_checks / exit_checks
+    const textarea = dialog.querySelector('textarea') as HTMLTextAreaElement;
+    textarea.value = 'Updated journal note without touching checklists';
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    await Promise.resolve();
+
+    const saveBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Save Note'
+    ) as HTMLButtonElement;
+    saveBtn.click();
+    await Promise.resolve();
+
+    expect(saveTradeNoteSpy).toHaveBeenCalledTimes(1);
+    const submitted = saveTradeNoteSpy.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(submitted.note).toBe('Updated journal note without touching checklists');
+    expect('process_checks' in submitted).toBe(false);
+    expect('exit_checks' in submitted).toBe(false);
   });
 });

@@ -19,13 +19,15 @@ frontend/src/
 │   ├── client.ts                  # Typed fetchJson<T> + ApiError normalization
 │   ├── portfolio.ts               # getAccounts, getPortfolio, getOpenTrades, switchAccount, syncAccount, runStrategyBenchmark
 │   ├── trades.ts                  # getTradeCandles (AbortSignal), saveTradeNote
-│   └── tags.ts                    # getTags, createTag, updateTag, deleteTag
+│   ├── tags.ts                    # getTags, createTag, updateTag, deleteTag
+│   └── criteria.ts                # getCriteria, createCriterion, updateCriterion, deleteCriterion
 ├── primitives/
 │   ├── useWebSocket.ts            # Reconnecting WS hook with onCleanup
 │   ├── useHoverTooltip.ts         # Shared viewport-clamped tooltip state + timer cleanup
 │   └── useClickOutside.ts         # Outside-click & Escape listener with onCleanup
 ├── utils/
 │   ├── formatters.ts              # Centralized currency, pct, R, and duration formatters
+│   ├── tradeReview.ts             # Process/Exit classification & live Capture Ratio preview
 │   ├── chartTransforms.ts         # Pure timestamp deduplication & timeframe slicing
 │   ├── chartTheme.ts              # Reads CSS semantic tokens for Lightweight Charts v5
 │   └── storage.ts                 # Typed localStorage helpers
@@ -44,10 +46,10 @@ frontend/src/
     ├── TradingStats.tsx           # Summary, symbol, hourly, and daily overview cards
     ├── VanTharpPanel.tsx          # Van Tharp SQN card, Poker/Roulette badge, 100-trade stabilization, R-Distribution
     ├── AdvancedStats.tsx          # Extended statistical edge, Risk of Ruin, Duration scatter
-    ├── ExcursionPanel.tsx         # MAE/MFE scatter plots & Trade Quality Matrix
-    ├── BenchmarkPanel.tsx         # Coin-Flip/Random-Session Monte Carlo, E-Ratio, Kelly/Optimal-f, OOS Survival, Drift & Process Matrix
+    ├── ExcursionPanel.tsx         # MAE/MFE scatter plots, Effective Capture Ratio, Left on Table (R) & Trade Quality Matrix
+    ├── BenchmarkPanel.tsx         # Coin-Flip/Random-Session Monte Carlo, 3-Number R Summary, Process/Exit Audit & Tight-BE Detector
     ├── CalendarView.tsx           # Daily P&L calendar + drill-down modal
-    ├── TradesTable.tsx            # Open/History/Playbook/Cashflows tabs + Journal modal
+    ├── TradesTable.tsx            # Open/History/Playbook/Cashflows tabs + Process/Exit Checklists & Journal modal
     └── TradeChartGrid.tsx         # Multi-timeframe (H1/M5/M1) trade execution chart grid
 ```
 

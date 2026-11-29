@@ -797,6 +797,84 @@ export const BenchmarkPanel: Component<BenchmarkPanelProps> = (props) => {
       {/* System Audit & Process Discipline Section */}
       <Show when={props.auditStats}>
         {(audit) => (
+          <div class="space-y-4">
+            {/* 3-Number R Summary Strip */}
+            <Show when={audit().process_matrix.summary}>
+              {(summary) => (
+                <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div class="bg-slate-900/90 border border-slate-800 rounded-2xl px-4 py-3">
+                    <div class="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                      Total P&amp;L (R)
+                    </div>
+                    <div
+                      class={`text-xl font-black mt-0.5 font-mono ${
+                        summary().total_r > 0
+                          ? 'text-emerald-400'
+                          : summary().total_r < 0
+                            ? 'text-rose-400'
+                            : 'text-slate-200'
+                      }`}
+                    >
+                      {formatSignedR(summary().total_r, 2)}
+                    </div>
+                    <div class="text-[10px] text-slate-500">
+                      {summary().reviewed_count} / {summary().total_count} trades scored
+                    </div>
+                  </div>
+
+                  <div
+                    class="bg-emerald-500/5 border border-emerald-500/25 rounded-2xl px-4 py-3"
+                    title="Net R across verified Clean Process trades (Process Score ≥ 80% or clean legacy A/B)"
+                  >
+                    <div class="text-[10px] uppercase tracking-wider text-emerald-300 font-semibold">
+                      Clean Process (R)
+                    </div>
+                    <div class="text-xl font-black text-emerald-400 mt-0.5 font-mono">
+                      {formatSignedR(summary().clean_process_r, 2)}
+                    </div>
+                    <div class="text-[10px] text-emerald-300/70">
+                      {audit().process_matrix.disciplined_win.count +
+                        audit().process_matrix.disciplined_loss.count}{' '}
+                      disciplined trades
+                    </div>
+                  </div>
+
+                  <div
+                    class="bg-rose-500/5 border border-rose-500/25 rounded-2xl px-4 py-3"
+                    title="Net R impact of Violation trades (Process Score < 80% or legacy mistake tags / C grades)"
+                  >
+                    <div class="text-[10px] uppercase tracking-wider text-rose-300 font-semibold">
+                      Cost of Violations (R)
+                    </div>
+                    <div
+                      class={`text-xl font-black mt-0.5 font-mono ${
+                        summary().violation_cost_r >= 0 ? 'text-amber-300' : 'text-rose-400'
+                      }`}
+                    >
+                      {formatSignedR(summary().violation_cost_r, 2)}
+                    </div>
+                    <div class="text-[10px] text-rose-300/70">
+                      {audit().process_matrix.lucky_gamble.count +
+                        audit().process_matrix.self_inflicted_loss.count}{' '}
+                      violation trades
+                    </div>
+                  </div>
+
+                  <div class="bg-slate-900/90 border border-slate-800 rounded-2xl px-4 py-3">
+                    <div class="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                      Unscored Bucket
+                    </div>
+                    <div class="text-xl font-black text-slate-200 mt-0.5 font-mono">
+                      {formatSignedR(summary().unscored_r, 2)}
+                    </div>
+                    <div class="text-[10px] text-slate-500">
+                      {audit().process_matrix.unscored?.count ?? 0} unreviewed trades (excluded from Clean R)
+                    </div>
+                  </div>
+                </div>
+              )}
+            </Show>
+
           <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
             {/* 1. In-Sample vs Out-of-Sample Survival */}
             <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 space-y-3">
@@ -982,7 +1060,7 @@ export const BenchmarkPanel: Component<BenchmarkPanelProps> = (props) => {
                   Process vs. Outcome Matrix
                 </h3>
                 <p class="text-[11px] text-slate-500">
-                  Classifies trades by journal mistake tags &amp; process grades
+                  Process Score &ge; 80% (or legacy A/B) vs. Violations (&lt; 80% / mistakes)
                 </p>
               </div>
 
@@ -991,7 +1069,7 @@ export const BenchmarkPanel: Component<BenchmarkPanelProps> = (props) => {
                   <div class="text-[10px] uppercase text-emerald-300 font-semibold">
                     Disciplined Win
                   </div>
-                  <div class="text-[10px] text-emerald-300/60">No mistakes · Win</div>
+                  <div class="text-[10px] text-emerald-300/60">Clean Process · Win</div>
                   <div class="text-base font-bold text-emerald-200 mt-0.5">
                     {audit().process_matrix.disciplined_win.count}
                     <span class="text-[10px] font-normal text-emerald-300/80 ml-1">
@@ -1007,7 +1085,7 @@ export const BenchmarkPanel: Component<BenchmarkPanelProps> = (props) => {
                   <div class="text-[10px] uppercase text-blue-300 font-semibold">
                     Disciplined Loss
                   </div>
-                  <div class="text-[10px] text-blue-300/60">No mistakes · Loss</div>
+                  <div class="text-[10px] text-blue-300/60">Clean Process · Loss</div>
                   <div class="text-base font-bold text-blue-200 mt-0.5">
                     {audit().process_matrix.disciplined_loss.count}
                     <span class="text-[10px] font-normal text-blue-300/80 ml-1">
@@ -1023,7 +1101,7 @@ export const BenchmarkPanel: Component<BenchmarkPanelProps> = (props) => {
                   <div class="text-[10px] uppercase text-amber-300 font-semibold">
                     Lucky Gamble
                   </div>
-                  <div class="text-[10px] text-amber-300/60">Mistake/C-grade · Win</div>
+                  <div class="text-[10px] text-amber-300/60">Violation · Win</div>
                   <div class="text-base font-bold text-amber-200 mt-0.5">
                     {audit().process_matrix.lucky_gamble.count}
                     <span class="text-[10px] font-normal text-amber-300/80 ml-1">
@@ -1039,7 +1117,7 @@ export const BenchmarkPanel: Component<BenchmarkPanelProps> = (props) => {
                   <div class="text-[10px] uppercase text-rose-300 font-semibold">
                     Self-Inflicted Loss
                   </div>
-                  <div class="text-[10px] text-rose-300/60">Mistake/C-grade · Loss</div>
+                  <div class="text-[10px] text-rose-300/60">Violation · Loss</div>
                   <div class="text-base font-bold text-rose-200 mt-0.5">
                     {audit().process_matrix.self_inflicted_loss.count}
                     <span class="text-[10px] font-normal text-rose-300/80 ml-1">
@@ -1051,7 +1129,116 @@ export const BenchmarkPanel: Component<BenchmarkPanelProps> = (props) => {
                   </div>
                 </div>
               </div>
+
+              <Show when={(audit().process_matrix.unscored?.count ?? 0) > 0}>
+                <div class="flex items-center justify-between text-[11px] bg-slate-950/70 border border-slate-800 rounded-xl px-3 py-1.5 text-slate-400">
+                  <span>
+                    Unscored: <strong class="text-slate-200">{audit().process_matrix.unscored!.count}</strong> ({audit().process_matrix.unscored!.pct.toFixed(0)}%)
+                  </span>
+                  <span class="font-mono text-slate-300">
+                    {formatSignedR(audit().process_matrix.unscored!.net_r, 2)}
+                  </span>
+                </div>
+              </Show>
             </div>
+          </div>
+
+          {/* Entry x Exit Leak & Tight-BE Auto-Detector Card */}
+          <Show when={audit().exit_audit}>
+            {(exitAudit) => (
+              <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
+                  <div>
+                    <h3 class="text-xs font-bold uppercase tracking-wider text-slate-300">
+                      Entry &times; Exit Leak &amp; Tight-BE Diagnostic
+                    </h3>
+                    <p class="text-[11px] text-slate-500">
+                      Separates Clean Exits (100%) from Exit Leaks (&lt;100%), 0R scratches, and post-exit Tight-BE continuations (&ge;+2.0R)
+                    </p>
+                  </div>
+                  <Show when={exitAudit().red_flag_capture_count > 0}>
+                    <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                      {exitAudit().red_flag_capture_count} Capture Red Flags (&lt;40% / Reversal)
+                    </span>
+                  </Show>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                  <div class="bg-amber-500/10 border border-amber-500/25 rounded-xl p-3 space-y-1">
+                    <div class="text-[10px] uppercase text-amber-300 font-semibold">
+                      Clean Entry + Exit Leak
+                    </div>
+                    <div class="text-lg font-extrabold text-amber-200">
+                      {exitAudit().clean_entry_exit_leak.count}
+                      <span class="text-xs font-normal text-amber-300/80 ml-1">
+                        ({exitAudit().clean_entry_exit_leak.pct.toFixed(1)}%)
+                      </span>
+                    </div>
+                    <div class="text-[10px] text-amber-200/80 font-mono">
+                      Realized {formatSignedR(exitAudit().clean_entry_exit_leak.net_r, 2)} · Left{' '}
+                      <strong class="text-amber-300">{exitAudit().clean_entry_exit_leak.left_on_table_r.toFixed(2)}R</strong>
+                    </div>
+                  </div>
+
+                  <div class="bg-emerald-500/10 border border-emerald-500/25 rounded-xl p-3 space-y-1">
+                    <div class="text-[10px] uppercase text-emerald-300 font-semibold">
+                      Clean Exit (3/3 · 100%)
+                    </div>
+                    <div class="text-lg font-extrabold text-emerald-200">
+                      {exitAudit().clean_exit.count}
+                      <span class="text-xs font-normal text-emerald-300/80 ml-1">
+                        ({exitAudit().clean_exit.pct.toFixed(1)}%)
+                      </span>
+                    </div>
+                    <div class="text-[10px] text-emerald-200/80 font-mono">
+                      Avg Capture: <strong>{exitAudit().clean_exit.avg_capture_pct.toFixed(1)}%</strong> · {formatSignedR(exitAudit().clean_exit.net_r, 2)}
+                    </div>
+                  </div>
+
+                  <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-1">
+                    <div class="text-[10px] uppercase text-slate-400 font-semibold">
+                      All Exit Leaks (&lt;100%)
+                    </div>
+                    <div class="text-lg font-extrabold text-rose-300">
+                      {exitAudit().exit_leak.count}
+                      <span class="text-xs font-normal text-slate-400 ml-1">
+                        ({exitAudit().exit_leak.pct.toFixed(1)}%)
+                      </span>
+                    </div>
+                    <div class="text-[10px] text-slate-400 font-mono">
+                      Avg Capture: <strong class="text-slate-200">{exitAudit().exit_leak.avg_capture_pct.toFixed(1)}%</strong> · Left{' '}
+                      <strong class="text-rose-300">{exitAudit().exit_leak.left_on_table_r.toFixed(2)}R</strong>
+                    </div>
+                  </div>
+
+                  <div
+                    class="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-1"
+                    title="Trades closed near breakeven (|R| <= 0.15) where 60m post-exit price reached >= +2.0R with initial SL intact"
+                  >
+                    <div class="text-[10px] uppercase text-slate-400 font-semibold">
+                      0R Scratch &amp; Tight-BE Leaks
+                    </div>
+                    <div class="text-lg font-extrabold text-slate-100">
+                      {exitAudit().scratch_be.count}
+                      <span class="text-xs font-normal text-slate-400 ml-1">
+                        scratch ({exitAudit().scratch_be.pct.toFixed(1)}%)
+                      </span>
+                    </div>
+                    <div class="text-[10px] font-mono">
+                      <span class={exitAudit().tight_be_leaks.count > 0 ? 'text-rose-400 font-semibold' : 'text-emerald-400'}>
+                        {exitAudit().tight_be_leaks.count} Tight-BE (&ge;2R)
+                      </span>
+                      <Show when={exitAudit().tight_be_leaks.count > 0}>
+                        <span class="text-slate-400">
+                          {' '}· Missed {exitAudit().tight_be_leaks.missed_r.toFixed(2)}R
+                        </span>
+                      </Show>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </Show>
           </div>
         )}
       </Show>

@@ -31,3 +31,25 @@ Reorder columns in `Closed History` so core trade identity and review/outcome co
 - Persist visible column keys in `localStorage` (e.g., `tradesTable.visibleColumns`).
 - **CSV Export** (`exportCsv`) continues to export all fields regardless of UI column visibility.
 - Ensure the empty-state `<td colspan={...}>` dynamically matches the count of currently visible columns.
+
+---
+
+## Process, Exit & Asymmetric Management — Next Iteration Ideas
+
+Deferred from the `/grill-me` design session ([SPEC.md](./SPEC.md)):
+
+### 1. Journal Metadata: Pre-Entry Plan & Market Regime
+- **Pre-Entry Plan**: Dedicated 1-line field on `trade_notes` (*"Where is the opposing level & who holds initiative?"*) separate from post-trade review notes.
+- **Market Regime**: `Trend / Impulse` vs. `Range / Balance` toggle on `trade_notes` so Playbook and Exit Audit can compare Capture Ratio and Left-on-Table separately for trend days (e.g., DAX40) vs. mean-reverting ranges (e.g., EUR/USD).
+
+### 2. Pyramiding / Scaling-In Cluster Analytics
+- Detect overlapping same-symbol, same-direction positions and group them into a **Trade Campaign / Cluster**.
+- Flag **Averaging Down** (adding while in drawdown — hard rule violation) vs. **Valid Pyramiding** (adding in profit).
+- Compare **Equal (`1 + 1`)** vs. **Reduced (`1 + 0.5`)** add-on geometry and combined campaign R.
+
+### 3. Fat-Tail Contribution & Fixed `+1R` Cap Counterfactual
+- Show what percentage of total R comes from the top 10–15% of winning trades/days.
+- Overlay a counterfactual **"What if capped at +1R?"** equity curve/expectancy comparison against actual uncapped exits.
+
+### 4. 30-Trade Block Audit View
+- Group trade history into sequential **30-trade blocks** (or weekly blocks) plotting Process Score %, Violation Cost R, Exit Leak %, and Left-on-Table R block-over-block for a fast 15-minute weekly audit.

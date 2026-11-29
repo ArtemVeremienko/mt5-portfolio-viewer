@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 import backend.database as legacy_db
-from backend.api.routes import accounts, portfolio, tags, trades, ws
+from backend.api.routes import accounts, criteria, portfolio, tags, trades, ws
 from backend.config import Settings
 from backend.domain.protocols import TradingGateway
 from backend.infrastructure.db.migrations import run_migrations
@@ -83,6 +83,7 @@ def create_app(
     app.include_router(portfolio.router)
     app.include_router(trades.router)
     app.include_router(tags.router)
+    app.include_router(criteria.router)
     app.include_router(ws.router)
 
     frontend_dist = cfg.frontend_dist

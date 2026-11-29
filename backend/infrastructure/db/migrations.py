@@ -4,10 +4,70 @@ import sqlite3
 import time
 from collections.abc import Callable
 
-LATEST_SCHEMA_VERSION = 6
+LATEST_SCHEMA_VERSION = 7
 
 VALID_TAG_KINDS = frozenset({"setup", "exit", "mistake"})
 VALID_MISTAKE_CATEGORIES = frozenset({"entry", "exit_mgmt"})
+VALID_CRITERIA_KINDS = frozenset({"process", "exit"})
+
+DEFAULT_PROCESS_CRITERIA: tuple[tuple[str, str, int], ...] = (
+    (
+        "Working Space (Exit-First)",
+        "Opposing target level identified with enough room before entry?",
+        1,
+    ),
+    (
+        "Entry, Not Reaction",
+        "Waited for pullback, base hold, and active initiative instead of chasing first impulse?",
+        2,
+    ),
+    (
+        "50% Impulse Rule",
+        "Entered with active vector (20-30% pullback) or after confirmed >50% break of prior impulse?",
+        3,
+    ),
+    (
+        "Clean Location",
+        "Outside mid-range and outside two-sided overlapping chop?",
+        4,
+    ),
+    (
+        "Session Timing",
+        "Opened in active window (after first 10-15m open, outside lunch chop & thin evening)?",
+        5,
+    ),
+)
+
+DEFAULT_EXIT_CRITERIA: tuple[tuple[str, str, int], ...] = (
+    (
+        "Stop Outside Base Buffer",
+        "Kept stop beyond M5 structural extreme (+ buffer) until a new base formed?",
+        1,
+    ),
+    (
+        "Structure-Based Exit",
+        "Exited at marked opposing level or confirmed initiative break (>50%), not P&L fear?",
+        2,
+    ),
+    (
+        "Volume Discipline",
+        "Held planned size to target without panic partial cuts at +0.8R-1R?",
+        3,
+    ),
+)
+
+DEFAULT_V7_EXIT_TAGS: tuple[str, ...] = ("Clean Exit",)
+DEFAULT_V7_ENTRY_MISTAKES: tuple[str, ...] = (
+    "FOMO Reaction",
+    "Counter-Impulse",
+    "Mid-Range",
+    "Bad Timing",
+)
+DEFAULT_V7_EXIT_MISTAKES: tuple[str, ...] = (
+    "Tight BE",
+    "Fear Exit",
+    "Overheld Target",
+)
 
 DEFAULT_EXIT_TAG_PRESETS = (
     "TP",
@@ -426,6 +486,97 @@ def _migrate_v6(cursor: sqlite3.Cursor) -> None:
         cursor.execute("ALTER TABLE trade_notes ADD COLUMN initial_risk_r REAL DEFAULT NULL")
 
 
+def _migrate_v7(cursor: sqlite3.Cursor) -> None:
+    """Add review_criteria, trade_note_checks, Process/Exit snapshots, potential_mfe_r, post_exit_mfe, and v7 behavioral tags."""
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS review_criteria (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL,
+            name TEXT NOT NULL,
+            name_lower TEXT NOT NULL,
+            description TEXT DEFAULT '',
+            sort_order INTEGER DEFAULT 0,
+            is_active INTEGER DEFAULT 1,
+            is_default INTEGER DEFAULT 0,
+            created_at INTEGER DEFAULT 0,
+            UNIQUE(kind, name_lower)
+        )
+        """
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_review_criteria_kind_active ON review_criteria(kind, is_active, sort_order)"
+    )
+
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS trade_note_checks (
+            ticket INTEGER NOT NULL,
+            criterion_id INTEGER NOT NULL,
+            passed INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (ticket, criterion_id),
+            FOREIGN KEY (ticket) REFERENCES trade_notes(ticket) ON DELETE CASCADE,
+            FOREIGN KEY (criterion_id) REFERENCES review_criteria(id) ON DELETE CASCADE
+        )
+        """
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_trade_note_checks_criterion ON trade_note_checks(criterion_id)"
+    )
+
+    note_cols = {
+        row[1] for row in cursor.execute("PRAGMA table_info(trade_notes)").fetchall()
+    }
+    for col_name, col_def in (
+        ("process_score", "INTEGER DEFAULT NULL"),
+        ("process_max", "INTEGER DEFAULT NULL"),
+        ("exit_score", "INTEGER DEFAULT NULL"),
+        ("exit_max", "INTEGER DEFAULT NULL"),
+        ("potential_mfe_r", "REAL DEFAULT NULL"),
+    ):
+        if col_name not in note_cols:
+            cursor.execute(f"ALTER TABLE trade_notes ADD COLUMN {col_name} {col_def}")
+
+    deal_cols = {
+        row[1] for row in cursor.execute("PRAGMA table_info(deals)").fetchall()
+    }
+    for col_name, col_def in (
+        ("post_exit_mfe_price", "REAL DEFAULT 0.0"),
+        ("post_exit_mfe_pips", "REAL DEFAULT 0.0"),
+        ("post_exit_mfe_amount", "REAL DEFAULT 0.0"),
+        ("post_exit_mfe_r", "REAL DEFAULT 0.0"),
+    ):
+        if col_name not in deal_cols:
+            cursor.execute(f"ALTER TABLE deals ADD COLUMN {col_name} {col_def}")
+
+    now_ts = int(time.time())
+    for name, desc, sort_order in DEFAULT_PROCESS_CRITERIA:
+        cursor.execute(
+            """
+            INSERT OR IGNORE INTO review_criteria (
+                kind, name, name_lower, description, sort_order, is_active, is_default, created_at
+            ) VALUES ('process', ?, ?, ?, ?, 1, 1, ?)
+            """,
+            (name, name.lower(), desc, sort_order, now_ts),
+        )
+    for name, desc, sort_order in DEFAULT_EXIT_CRITERIA:
+        cursor.execute(
+            """
+            INSERT OR IGNORE INTO review_criteria (
+                kind, name, name_lower, description, sort_order, is_active, is_default, created_at
+            ) VALUES ('exit', ?, ?, ?, ?, 1, 1, ?)
+            """,
+            (name, name.lower(), desc, sort_order, now_ts),
+        )
+
+    for tag in DEFAULT_V7_EXIT_TAGS:
+        register_tag_cursor(cursor, "exit", tag, "", is_default=1)
+    for tag in DEFAULT_V7_ENTRY_MISTAKES:
+        register_tag_cursor(cursor, "mistake", tag, "entry", is_default=1)
+    for tag in DEFAULT_V7_EXIT_MISTAKES:
+        register_tag_cursor(cursor, "mistake", tag, "exit_mgmt", is_default=1)
+
+
 _MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Cursor], None]], ...] = (
     (1, _migrate_v1),
     (2, _migrate_v2),
@@ -433,6 +584,7 @@ _MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Cursor], None]], ...] = (
     (4, _migrate_v4),
     (5, _migrate_v5),
     (6, _migrate_v6),
+    (7, _migrate_v7),
 )
 
 

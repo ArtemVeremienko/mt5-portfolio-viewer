@@ -7,6 +7,7 @@ from typing import Any
 
 from backend.domain.pips import calculate_trade_pips
 from backend.domain.risk import compute_1r_risk, is_valid_losing_sl
+from backend.services.analytics.excursions import compute_trade_capture_metrics
 from backend.services.analytics.filters import format_duration
 
 
@@ -127,6 +128,24 @@ def build_curves_and_trades(
                     if risk_1r > 0
                     else float(d.get("mfe_r", 0.0) or 0.0)
                 )
+                post_exit_mfe_amt = float(d.get("post_exit_mfe_amount", 0.0) or 0.0)
+                post_exit_mfe_r = (
+                    round(post_exit_mfe_amt / risk_1r, 2)
+                    if risk_1r > 0 and post_exit_mfe_amt > 0
+                    else float(d.get("post_exit_mfe_r", 0.0) or 0.0)
+                )
+                raw_pot_mfe = note_obj.get("potential_mfe_r") if note_obj else None
+                potential_mfe_r = (
+                    round(float(raw_pot_mfe), 2)
+                    if raw_pot_mfe is not None and float(raw_pot_mfe) > 0
+                    else None
+                )
+                cap_metrics = compute_trade_capture_metrics(
+                    r_multiple=r_mult,
+                    intra_mfe_r=mfe_r,
+                    post_exit_mfe_r=post_exit_mfe_r,
+                    potential_mfe_r=potential_mfe_r,
+                )
 
                 deal_record = dict(d)
                 deal_record["commission"] = round(total_comm_deal, 2)
@@ -142,6 +161,13 @@ def build_curves_and_trades(
                 deal_record["mfe_pips"] = mfe_pips
                 deal_record["mae_r"] = mae_r
                 deal_record["mfe_r"] = mfe_r
+                deal_record["post_exit_mfe_amount"] = post_exit_mfe_amt
+                deal_record["post_exit_mfe_r"] = post_exit_mfe_r
+                deal_record["potential_mfe_r"] = potential_mfe_r
+                deal_record["effective_mfe_r"] = cap_metrics["effective_mfe_r"]
+                deal_record["capture_ratio_pct"] = cap_metrics["capture_ratio_pct"]
+                deal_record["capture_band"] = cap_metrics["capture_band"]
+                deal_record["left_on_table_r"] = cap_metrics["left_on_table_r"]
 
                 pips_val = calculate_trade_pips(d)
                 open_t = int(d.get("open_time", 0) or d.get("time", 0) or 0)

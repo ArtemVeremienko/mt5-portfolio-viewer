@@ -4,6 +4,7 @@ import re
 from typing import Any
 
 from backend.infrastructure.db.migrations import parse_tag_list
+from backend.services.analytics.audit import classify_process
 
 _AUTO_SL_TP_RE = re.compile(r"^\[(sl|tp)\s+[\d.]+\]$", re.IGNORECASE)
 
@@ -118,7 +119,7 @@ def filter_and_scope_deals(
                     deal_setups = {s.lower() for s in parse_tag_list(note.get("setup_tag"))}
                     if setup_filter not in deal_setups:
                         continue
-                if exclude_mistakes and parse_tag_list(note.get("mistake_tag")):
+                if exclude_mistakes and classify_process(note) == "violation":
                     continue
         filtered.append(d)
 

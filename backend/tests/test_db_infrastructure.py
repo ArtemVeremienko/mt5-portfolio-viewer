@@ -100,10 +100,42 @@ def test_run_migrations_creates_schema_indexes_and_normalizes_tags(tmp_path: Pat
         # Idempotent re-run
         run_migrations(conn)
         assert conn.execute("PRAGMA user_version;").fetchone()[0] == LATEST_SCHEMA_VERSION
-        assert LATEST_SCHEMA_VERSION == 6
+        assert LATEST_SCHEMA_VERSION == 7
         note_cols = {r[1] for r in conn.execute("PRAGMA table_info(trade_notes)").fetchall()}
         assert "initial_sl" in note_cols
         assert "initial_risk_r" in note_cols
+        assert "process_score" in note_cols
+        assert "process_max" in note_cols
+        assert "exit_score" in note_cols
+        assert "exit_max" in note_cols
+        assert "potential_mfe_r" in note_cols
+
+        deal_cols = {r[1] for r in conn.execute("PRAGMA table_info(deals)").fetchall()}
+        assert "post_exit_mfe_price" in deal_cols
+        assert "post_exit_mfe_pips" in deal_cols
+        assert "post_exit_mfe_amount" in deal_cols
+        assert "post_exit_mfe_r" in deal_cols
+
+        # Verify v7 seeded criteria (5 process + 3 exit)
+        proc_cnt = conn.execute(
+            "SELECT COUNT(*) FROM review_criteria WHERE kind = 'process' AND is_active = 1"
+        ).fetchone()[0]
+        exit_cnt = conn.execute(
+            "SELECT COUNT(*) FROM review_criteria WHERE kind = 'exit' AND is_active = 1"
+        ).fetchone()[0]
+        assert proc_cnt == 5
+        assert exit_cnt == 3
+
+        # Verify v7 seeded behavioral tags
+        v7_tags = {
+            (r["kind"], r["name"], r["category"])
+            for r in conn.execute("SELECT kind, name, category FROM review_tags").fetchall()
+        }
+        assert ("exit", "Clean Exit", "") in v7_tags
+        assert ("mistake", "FOMO Reaction", "entry") in v7_tags
+        assert ("mistake", "Tight BE", "exit_mgmt") in v7_tags
+        assert ("mistake", "Fear Exit", "exit_mgmt") in v7_tags
+        assert ("mistake", "Overheld Target", "exit_mgmt") in v7_tags
 
         # Verify setup & exit tags were also normalized into trade_note_tags
         assert ("setup", "London Breakout") in linked_pairs

@@ -28,6 +28,9 @@ export interface SaveTradeNotePayload {
   execution_grade: string;
   management_grade: string;
   initial_sl?: number | null;
+  process_checks?: Record<number, boolean> | null;
+  exit_checks?: Record<number, boolean> | null;
+  potential_mfe_r?: number | null;
 }
 
 export function getTradeCandles(

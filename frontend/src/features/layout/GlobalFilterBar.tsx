@@ -134,9 +134,9 @@ export const GlobalFilterBar: Component<GlobalFilterBarProps> = (props) => {
               ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/40'
               : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-white'
           }`}
-          title="Isolate System Trades by excluding trades tagged with mistakes"
+          title="Isolate Clean Process trades by excluding Violations (Process Score < 80%, mistake tags, or legacy C grades)"
         >
-          System Only (No Mistakes)
+          System Only (Clean Process)
         </button>
 
         <Show when={props.accountsCount > 1}>

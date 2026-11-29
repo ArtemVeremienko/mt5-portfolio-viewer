@@ -10,7 +10,7 @@ from typing import Any
 import MetaTrader5 as mt5
 
 from backend.domain.pips import get_pip_size
-from backend.domain.risk import compute_1r_risk
+from backend.domain.risk import compute_1r_risk, is_valid_losing_sl
 
 logger = logging.getLogger(__name__)
 
@@ -282,6 +282,120 @@ class LiveMT5Gateway:
             mfe_amount,
         )
 
+    def _calc_excursion_amount(
+        self,
+        symbol: str,
+        deal_type: int,
+        open_price: float,
+        close_price: float,
+        net_profit: float,
+        volume: float,
+        price_dist: float,
+    ) -> float:
+        if price_dist <= 0 or not symbol or open_price <= 0:
+            return 0.0
+        if self.is_connected() and volume > 0:
+            try:
+                order_type = mt5.ORDER_TYPE_BUY if deal_type == 0 else mt5.ORDER_TYPE_SELL
+                target = open_price + price_dist if deal_type == 0 else open_price - price_dist
+                calc_val = mt5.order_calc_profit(order_type, symbol, volume, open_price, target)
+                if calc_val is not None:
+                    return round(abs(float(calc_val)), 2)
+            except Exception:
+                pass
+
+        sym_upper = symbol.upper()
+        price_diff = abs(close_price - open_price)
+        if price_diff > 1e-6 and abs(net_profit) > 1e-4:
+            pip_val = abs(net_profit) / price_diff
+            return round(price_dist * pip_val, 2)
+        if any(c in sym_upper for c in ("EUR", "USD", "GBP", "CHF", "AUD", "NZD", "CAD")):
+            if "JPY" in sym_upper:
+                return round((price_dist / 0.01) * volume * 1000.0 / 150.0, 2)
+            return round(price_dist * volume * 100000.0, 2)
+        if "XAU" in sym_upper:
+            return round(price_dist * volume * 100.0, 2)
+        return round(price_dist * volume * 1.1, 2)
+
+    def calculate_post_exit_mfe(
+        self,
+        symbol: str,
+        deal_type: int,
+        open_price: float,
+        close_time: int,
+        volume: float,
+        initial_sl: float,
+        lookahead_minutes: int = 60,
+        close_price: float = 0.0,
+        net_profit: float = 0.0,
+    ) -> tuple[float, float, float]:
+        """Scan M1 (fallback M5) bars for up to lookahead_minutes after close, stopping if initial_sl is crossed."""
+        if not symbol or open_price <= 0 or close_time <= 0 or not self.is_connected():
+            return 0.0, 0.0, 0.0
+
+        end_ts = int(close_time) + max(1, int(lookahead_minutes)) * 60
+        from_dt = datetime.fromtimestamp(int(close_time), tz=UTC)
+        to_dt = datetime.fromtimestamp(end_ts, tz=UTC)
+
+        with contextlib.suppress(Exception):
+            mt5.symbol_select(symbol, True)
+
+        rates: Any = None
+        try:
+            rates = mt5.copy_rates_range(symbol, mt5.TIMEFRAME_M1, from_dt, to_dt)
+            if rates is None or len(rates) == 0:
+                rates = mt5.copy_rates_range(symbol, mt5.TIMEFRAME_M5, from_dt, to_dt)
+        except Exception as exc:
+            logger.warning("Error fetching post-exit rates for %s: %s", symbol, exc)
+            return 0.0, 0.0, 0.0
+
+        if rates is None or len(rates) == 0:
+            return 0.0, 0.0, 0.0
+
+        bars = sorted(
+            (
+                bar
+                for bar in rates
+                if int(close_time) <= int(bar["time"]) <= end_ts
+            ),
+            key=lambda b: int(b["time"]),
+        )
+        if not bars:
+            return 0.0, 0.0, 0.0
+
+        best_price = open_price
+        for bar in bars:
+            bar_h = float(bar["high"])
+            bar_l = float(bar["low"])
+            if deal_type == 0:
+                if initial_sl > 0 and bar_l > 0 and bar_l <= initial_sl:
+                    break
+                if bar_h > best_price:
+                    best_price = bar_h
+            else:
+                if initial_sl > 0 and bar_h > 0 and bar_h >= initial_sl:
+                    break
+                if bar_l > 0 and bar_l < best_price:
+                    best_price = bar_l
+
+        if deal_type == 0:
+            post_price = max(0.0, best_price - open_price)
+        else:
+            post_price = max(0.0, open_price - best_price)
+
+        pip_size = get_pip_size(symbol, open_price)
+        post_pips = round(post_price / pip_size, 1)
+        post_amount = self._calc_excursion_amount(
+            symbol=symbol,
+            deal_type=deal_type,
+            open_price=open_price,
+            close_price=close_price,
+            net_profit=net_profit,
+            volume=volume,
+            price_dist=post_price,
+        )
+        return round(post_price, 5), post_pips, post_amount
+
     def get_history_deals(self, from_timestamp: int = 0) -> list[dict[str, Any]]:
         """Fetch closed deals and balance transactions from MT5."""
         if not self.is_connected():
@@ -348,6 +462,10 @@ class LiveMT5Gateway:
                         "mfe_amount": 0.0,
                         "mae_r": 0.0,
                         "mfe_r": 0.0,
+                        "post_exit_mfe_price": 0.0,
+                        "post_exit_mfe_pips": 0.0,
+                        "post_exit_mfe_amount": 0.0,
+                        "post_exit_mfe_r": 0.0,
                     }
                 )
                 continue
@@ -380,6 +498,7 @@ class LiveMT5Gateway:
                 0.0,
                 0.0,
             )
+            post_exit_mfe_price, post_exit_mfe_pips, post_exit_mfe_amount = 0.0, 0.0, 0.0
             net_profit = float(d.profit) + float(d.swap) + float(d.commission)
             if d.entry in (1, 2) and d.type in (0, 1):
                 mae_price, mfe_price, mae_pips, mfe_pips, mae_amount, mfe_amount = (
@@ -394,6 +513,22 @@ class LiveMT5Gateway:
                         volume=float(d.volume),
                         open_time_msc=open_time_msc_val,
                         close_time_msc=int(getattr(d, "time_msc", 0) or int(d.time) * 1000),
+                    )
+                )
+                valid_initial_sl = (
+                    sl_val if is_valid_losing_sl(pos_type, open_price_val, sl_val) else 0.0
+                )
+                post_exit_mfe_price, post_exit_mfe_pips, post_exit_mfe_amount = (
+                    self.calculate_post_exit_mfe(
+                        symbol=d.symbol or "",
+                        deal_type=pos_type,
+                        open_price=open_price_val,
+                        close_time=int(d.time),
+                        volume=float(d.volume),
+                        initial_sl=valid_initial_sl,
+                        lookahead_minutes=60,
+                        close_price=float(d.price),
+                        net_profit=net_profit,
                     )
                 )
 
@@ -417,6 +552,7 @@ class LiveMT5Gateway:
             r_multiple = round(net_profit / risk_r, 3) if risk_r > 0 else 0.0
             mae_r = round(mae_amount / risk_r, 2) if risk_r > 0 else 0.0
             mfe_r = round(mfe_amount / risk_r, 2) if risk_r > 0 else 0.0
+            post_exit_mfe_r = round(post_exit_mfe_amount / risk_r, 2) if risk_r > 0 else 0.0
 
             res.append(
                 {
@@ -451,6 +587,10 @@ class LiveMT5Gateway:
                     "mfe_amount": mfe_amount,
                     "mae_r": mae_r,
                     "mfe_r": mfe_r,
+                    "post_exit_mfe_price": post_exit_mfe_price,
+                    "post_exit_mfe_pips": post_exit_mfe_pips,
+                    "post_exit_mfe_amount": post_exit_mfe_amount,
+                    "post_exit_mfe_r": post_exit_mfe_r,
                 }
             )
         return res

@@ -45,9 +45,9 @@ backend/
 
 ## 3. Data Model & SQLite Schema
 
-> Full ER diagram, table/index breakdown, migration history (`v1`–`v5`), and SQLite vs. PostgreSQL/MongoDB rationale: [specs/database.md](./database.md).
+> Full ER diagram, table/index breakdown, migration history (`v1`–`v7`), and SQLite vs. PostgreSQL/MongoDB rationale: [specs/database.md](./database.md).
 
-Stored locally in `data/portfolio.db` using `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, `PRAGMA busy_timeout=5000`, and versioned migrations tracked via `PRAGMA user_version` (currently **v5**):
+Stored locally in `data/portfolio.db` using `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, `PRAGMA busy_timeout=5000`, and versioned migrations tracked via `PRAGMA user_version` (currently **v7**):
 
 ### `accounts` Table
 - `login` (PRIMARY KEY): MT5 account login number.
@@ -59,16 +59,18 @@ Stores closed trade deals (`entry = DEAL_ENTRY_OUT`) and balance operations (`ty
 - Composite `PRIMARY KEY (account_id, ticket)` (prevents multi-broker ticket collisions), `order_id`, `account_id` (FK -> `accounts.login`).
 - `time`, `time_msc`, `type` (`0`=Buy, `1`=Sell, `2`=Balance), `entry`.
 - `symbol`, `volume`, `price`, `profit`, `swap`, `commission`, `sl`, `tp`, `open_time`, `open_price`, `comment`, `magic`.
-- `risk_r`, `r_multiple`, `mae_price`, `mfe_price`, `mae_pips`, `mfe_pips`, `mae_amount`, `mfe_amount`, `mae_r`, `mfe_r`.
+- `risk_r`, `r_multiple`, `mae_price`, `mfe_price`, `mae_pips`, `mfe_pips`, `mae_amount`, `mfe_amount`, `mae_r`, `mfe_r`, `post_exit_mfe_price`, `post_exit_mfe_pips`, `post_exit_mfe_amount`, `post_exit_mfe_r`.
 - Indexes: `idx_deals_acc_time`, `idx_deals_acc_entry_time`, `idx_deals_symbol`.
 
 ### `equity_snapshots` Table
 - `id` (PK), `account_id` (FK -> `accounts.login`), `timestamp`, `balance`, `equity`, `growth_pct`, `drawdown_pct`, `cumulative_r`.
 
-### `trade_notes`, `review_tags` & `trade_note_tags` (Normalized Tagging)
-- `trade_notes`: `ticket` (PK), `account_id`, `note`, `setup_tag`, `mistake_tag`, `exit_tag`, `entry_grade`, `execution_grade`, `management_grade`, `updated_at`.
+### `trade_notes`, `review_tags`, `trade_note_tags`, `review_criteria` & `trade_note_checks`
+- `trade_notes`: `ticket` (PK), `account_id`, `note`, `setup_tag`, `mistake_tag`, `exit_tag`, `entry_grade`, `execution_grade`, `management_grade`, `initial_sl`, `initial_risk_r`, `process_score`, `process_max`, `exit_score`, `exit_max`, `potential_mfe_r`, `updated_at`.
 - `review_tags`: `id` (PK), `kind` (`setup` | `exit` | `mistake`), `name`, `name_lower`, `category` (`entry` | `exit_mgmt`), `is_default`, `created_at`.
 - `trade_note_tags`: Normalized join table `(ticket, tag_id)` with `ON DELETE CASCADE` to `trade_notes(ticket)` and `review_tags(id)` for fast SQL usage counts, merges, and cascading deletes.
+- `review_criteria`: Customizable binary checklist criteria (`process` | `exit`), soft-archived via `is_active = 0` to preserve historical trade snapshots.
+- `trade_note_checks`: Normalized join table `(ticket, criterion_id, passed)` with `ON DELETE CASCADE`.
 
 ### `trade_candles` Table
 - Composite PK `(ticket, timeframe)` caching zlib-compressed `candles_blob` (with legacy `candles_json` fallback), `cached_at` (`idx_trade_candles_cached_at`), and TTL eviction.
@@ -120,13 +122,13 @@ $$\text{SQN} = \frac{\bar{R}}{\sigma_R} \times \min(10.0, \sqrt{N})$$
 - `min_sample_target`: 30 trades; `benchmark_target`: 100 trades.
 
 ### 5.3 Pipeline Modules (`backend/services/analytics/`)
-- `filters.py`: Time window, symbol, direction, comment, magic, `setup_tag`, `exclude_mistakes` ("System Only"), and `scope=last100` slicing.
-- `curves.py`: TWR equity/balance curves, intra-trade MAE drawdown, and live right-edge floating PnL point.
+- `filters.py`: Time window, symbol, direction, comment, magic, `setup_tag`, `exclude_mistakes` ("System Only" — excludes Process Violations `< 80%` and legacy mistake/`C`-grade trades), and `scope=last100` slicing.
+- `curves.py`: TWR equity/balance curves, intra-trade MAE drawdown, 1R-rescaled `post_exit_mfe_r`, per-trade `effective_mfe_r` / `capture_ratio_pct` / `capture_band` / `left_on_table_r`, and live right-edge floating PnL point.
 - `statistics.py`: Sharpe, Sortino, Wald-Wolfowitz Z-score, AHPR/GHPR, Risk of Ruin, and UTC period PnL.
 - `breakdowns.py`: Monthly matrix, 4-quadrant monthly analytics, symbol/hourly/DoW/calendar aggregations.
-- `excursions.py`: MAE/MFE percentiles (P50/P90), MFE capture efficiency, `edge_ratio`, and `median_edge_ratio` ($\text{MFE}_R / \text{MAE}_R$).
+- `excursions.py`: MAE/MFE percentiles (P50/P90), MFE capture efficiency, `effective_capture_ratio_pct`, `total_left_on_table_r`, `edge_ratio`, and `median_edge_ratio` ($\text{MFE}_R / \text{MAE}_R$).
 - `benchmark.py`: Coin-flip, window-jitter, and `random_session` Monte Carlo simulator (`run_coin_flip_monte_carlo`), fixed-horizon Edge Ratio (`compute_fixed_horizon_excursions`), and Kelly / Ralph Vince Optimal-$f$ (`compute_kelly_and_optimal_f`).
-- `audit.py`: System classification (`poker`/`roulette`/`developing`), 50/50 OOS survival & rolling expectancy (`compute_oos_survival`), SL-widening & revenge-sizing drift (`compute_execution_drift`), and 2×2 Process-vs-Outcome matrix (`compute_process_outcome_matrix`).
+- `audit.py`: System classification (`poker`/`roulette`/`developing`), 50/50 OOS survival & rolling expectancy (`compute_oos_survival`), SL-widening & revenge-sizing drift (`compute_execution_drift`), Process-vs-Outcome matrix with `unscored` & 3-Number R Summary (`compute_process_outcome_matrix`), and Exit Audit with Clean Entry + Exit Leak, 0R scratch, and Tight-BE auto-detector (`compute_exit_audit`).
 - `pipeline.py`: Composes the full response (including `audit_stats`) and guarantees 100% schema parity for empty deals (`empty_analytics_response`).
 
 ---
@@ -141,8 +143,10 @@ $$\text{SQN} = \frac{\bar{R}}{\sigma_R} \times \min(10.0, \sqrt{N})$$
 | `/api/portfolio` | GET | Portfolio statistics, curves, heatmaps, excursions, audit stats, and closed trades (`risk_pct` `0 < x <= 1`, `setup_tag`, `exclude_mistakes`, `revenge_window_min` `1..240`) |
 | `/api/portfolio/benchmark` | POST | Run Coin-Flip / Window-Jitter / Random-Session Monte Carlo benchmark, fixed-horizon E-Ratio, and Kelly/Optimal-$f$ via `benchmark_service.execute_strategy_benchmark` |
 | `/api/trades/open` | GET | Active open positions from MT5/simulator |
-| `/api/trades/note` | POST | Save trade journal note, grades, and normalized tags |
+| `/api/trades/note` | POST | Save trade journal note, Process/Exit checklist checks, `initial_sl` / `potential_mfe_r` overrides, and normalized tags |
 | `/api/trades/{ticket}/candles` | GET | Cache-aside H1/M5/M1 OHLC bars for a trade |
 | `/api/tags` | GET / POST | List or create review tags (`setup`, `exit`, `mistake`) |
 | `/api/tags/{tag_id}` | PATCH / DELETE | Rename/merge or cascade-delete review tags |
+| `/api/criteria` | GET / POST | List or create customizable Process/Exit checklist criteria |
+| `/api/criteria/{criterion_id}` | PATCH / DELETE | Rename/edit or soft-archive checklist criteria (`is_active = 0`) |
 | `/ws/live` | WebSocket | 1Hz streaming updates for live equity, balance, and open positions |

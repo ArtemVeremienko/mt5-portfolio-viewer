@@ -440,15 +440,37 @@ export const ExcursionPanel: Component<ExcursionPanelProps> = (props) => {
           <div class="bg-slate-900/90 border border-blue-500/30 rounded-2xl p-4 shadow-xl flex flex-col justify-between">
             <div>
               <div class="flex items-center justify-between text-xs text-blue-400 font-semibold mb-1">
-                <span class="uppercase tracking-wider">MFE Capture Efficiency</span>
+                <span class="uppercase tracking-wider">Effective Capture Ratio</span>
                 <Target size={15} />
               </div>
-              <div class="text-2xl font-black text-white mt-1">
-                {stats()?.mfe_capture_efficiency_pct?.toFixed(1) || '0.0'}%
+              {(() => {
+                const cap = stats()?.effective_capture_ratio_pct ?? stats()?.mfe_capture_efficiency_pct ?? 0;
+                const capColor = cap >= 65 ? 'text-emerald-400' : cap >= 40 ? 'text-amber-300' : 'text-rose-400';
+                return (
+                  <div class="flex items-baseline gap-2 mt-1">
+                    <span class={`text-2xl font-black ${capColor}`}>
+                      {cap.toFixed(1)}%
+                    </span>
+                    <span class="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 text-[10px] font-mono">
+                      Target 65–85%
+                    </span>
+                  </div>
+                );
+              })()}
+              <div class="mt-1.5 flex items-center justify-between text-[11px] font-mono text-slate-400">
+                <span>
+                  Left on Table:{' '}
+                  <strong class="text-amber-300">
+                    {(stats()?.total_left_on_table_r ?? 0).toFixed(2)}R
+                  </strong>
+                </span>
+                <span>
+                  Intra Win: <strong class="text-slate-200">{(stats()?.mfe_capture_efficiency_pct ?? 0).toFixed(1)}%</strong>
+                </span>
               </div>
             </div>
             <p class="text-[11px] text-slate-400 mt-2">
-              Average % of maximum available profit locked in before close on winning trades.
+              Realized R vs. Effective MFE (manual override or max of intra + 60m SL-safe post-exit MFE).
             </p>
           </div>
 
@@ -922,6 +944,14 @@ export const ExcursionPanel: Component<ExcursionPanelProps> = (props) => {
                   {formatExcursion(t().mfe_pips, t().mfe_amount, t().mfe_r)}
                 </span>
               </div>
+              <Show when={(t().effective_mfe_r ?? 0) > 0}>
+                <div class="flex justify-between">
+                  <span class="text-slate-400">Effective MFE / Left:</span>
+                  <span class="font-mono text-amber-300">
+                    {(t().effective_mfe_r ?? 0).toFixed(2)}R / {(t().left_on_table_r ?? 0).toFixed(2)}R
+                  </span>
+                </div>
+              </Show>
               <div class="flex justify-between border-t border-slate-800 pt-1 text-[11px]">
                 <span class="text-purple-300">Intra-trade Ratio (MFE/MAE):</span>
                 <span class="font-mono font-bold text-purple-300">{ratio}x</span>
@@ -954,16 +984,30 @@ export const ExcursionPanel: Component<ExcursionPanelProps> = (props) => {
               <th class="py-2.5 px-2">Realized Return</th>
               <th class="py-2.5 px-2">MAE (Drawdown)</th>
               <th class="py-2.5 px-2">MFE (Peak Profit)</th>
+              <th class="py-2.5 px-2 text-right">Eff. MFE (R)</th>
               <th class="py-2.5 px-2 text-right">Intra Ratio</th>
-              <th class="py-2.5 px-2 text-right">MFE Capture %</th>
+              <th class="py-2.5 px-2 text-right">Capture %</th>
+              <th class="py-2.5 px-2 text-right">Left (R)</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-800/60">
             <For each={trades().slice(0, 15)}>
               {(t) => {
                 const isWin = t.net_profit >= 0;
-                const capturePct = t.mfe_amount > 0 && isWin ? Math.min(100, Math.max(0, (t.net_profit / t.mfe_amount) * 100)) : 0;
+                const effMfeR = t.effective_mfe_r ?? t.mfe_r ?? 0;
+                const capturePct = t.capture_ratio_pct ?? (
+                  t.mfe_amount > 0 && isWin ? Math.min(100, Math.max(0, (t.net_profit / t.mfe_amount) * 100)) : null
+                );
+                const leftR = t.left_on_table_r ?? Math.max(0, effMfeR - t.r_multiple);
                 const ratio = t.mae_amount > 0 ? (t.mfe_amount / t.mae_amount).toFixed(2) : '∞';
+                const captureColorClass = () => {
+                  if (capturePct === null || t.capture_band === 'loss') return 'text-slate-500';
+                  if (t.capture_band === 'leak' || t.capture_band === 'reversal' || capturePct < 40) {
+                    return 'text-rose-400';
+                  }
+                  if (capturePct >= 65) return 'text-emerald-400';
+                  return 'text-amber-300';
+                };
                 return (
                   <tr class="hover:bg-slate-800/30 transition-colors">
                     <td class="py-2 px-3 font-mono">
@@ -987,13 +1031,24 @@ export const ExcursionPanel: Component<ExcursionPanelProps> = (props) => {
                     <td class="py-2 px-2 font-mono text-cyan-400">
                       {formatExcursion(t.mfe_pips, t.mfe_amount, t.mfe_r)}
                     </td>
+                    <td class="py-2 px-2 text-right font-mono text-slate-200">
+                      {effMfeR > 0 ? `${effMfeR.toFixed(2)}R` : '—'}
+                      <Show when={t.potential_mfe_r != null}>
+                        <span class="ml-1 text-[9px] text-amber-300" title="Manual Structural MFE override">M</span>
+                      </Show>
+                    </td>
                     <td class="py-2 px-2 text-right font-mono text-purple-300 font-semibold">
                       {ratio}x
                     </td>
                     <td class="py-2 px-2 text-right font-mono font-semibold">
-                      <span class={isWin ? 'text-blue-400' : 'text-slate-500'}>
-                        {isWin ? `${capturePct.toFixed(1)}%` : '—'}
+                      <span class={captureColorClass()}>
+                        {capturePct !== null && t.capture_band !== 'loss'
+                          ? `${capturePct.toFixed(1)}%`
+                          : '—'}
                       </span>
+                    </td>
+                    <td class="py-2 px-2 text-right font-mono text-amber-300">
+                      {effMfeR > 0 && leftR > 0 ? `${leftR.toFixed(2)}R` : '—'}
                     </td>
                   </tr>
                 );

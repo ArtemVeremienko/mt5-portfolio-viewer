@@ -1,4 +1,17 @@
 export type TradeGrade = 'A' | 'B' | 'C' | '';
+export type ReviewCriterionKind = 'process' | 'exit';
+export type CaptureBand = 'ideal' | 'above' | 'moderate' | 'leak' | 'reversal' | 'loss' | null;
+
+export interface ReviewCriterion {
+  id: number;
+  kind: ReviewCriterionKind;
+  name: string;
+  description: string;
+  sort_order: number;
+  is_active: boolean;
+  is_default: boolean;
+  created_at: number;
+}
 
 export type MetricMode = 'currency' | 'pct' | 'r';
 export type TradeScope = 'all' | 'last100';
@@ -307,6 +320,15 @@ export interface TradeDeal {
   mfe_pips?: number;
   mae_r?: number;
   mfe_r?: number;
+  post_exit_mfe_price?: number;
+  post_exit_mfe_pips?: number;
+  post_exit_mfe_amount?: number;
+  post_exit_mfe_r?: number;
+  potential_mfe_r?: number | null;
+  effective_mfe_r?: number;
+  capture_ratio_pct?: number | null;
+  capture_band?: CaptureBand;
+  left_on_table_r?: number;
   risk_source?: 'sl' | 'manual_sl' | 'balance_pct';
   sl_diff_pts?: number;
   initial_sl?: number | null;
@@ -317,6 +339,12 @@ export interface TradeDeal {
   entry_grade?: TradeGrade;
   execution_grade?: TradeGrade;
   management_grade?: TradeGrade;
+  process_score?: number | null;
+  process_max?: number | null;
+  exit_score?: number | null;
+  exit_max?: number | null;
+  process_checks?: Record<string, boolean>;
+  exit_checks?: Record<string, boolean>;
 }
 
 export type ReviewTagKind = 'setup' | 'exit' | 'mistake';
@@ -346,6 +374,12 @@ export interface ExcursionTrade {
   mfe_amount: number;
   mae_r: number;
   mfe_r: number;
+  post_exit_mfe_r?: number;
+  potential_mfe_r?: number | null;
+  effective_mfe_r?: number;
+  capture_ratio_pct?: number | null;
+  capture_band?: CaptureBand;
+  left_on_table_r?: number;
 }
 
 export interface ExcursionStats {
@@ -362,6 +396,8 @@ export interface ExcursionStats {
   optimal_tp_p90_amount?: number;
   optimal_tp_p90_r?: number;
   mfe_capture_efficiency_pct: number;
+  effective_capture_ratio_pct?: number;
+  total_left_on_table_r?: number;
   avg_mae_pips: number;
   avg_mae_amount: number;
   avg_mae_r: number;
@@ -444,6 +480,55 @@ export interface ProcessMatrixQuadrant {
   avg_r: number;
 }
 
+export interface ProcessMatrixSummary {
+  total_r: number;
+  clean_process_r: number;
+  violation_cost_r: number;
+  unscored_r: number;
+  reviewed_count: number;
+  total_count: number;
+}
+
+export interface ExitAuditStats {
+  clean_exit: {
+    count: number;
+    pct: number;
+    net_r: number;
+    avg_capture_pct: number;
+  };
+  exit_leak: {
+    count: number;
+    pct: number;
+    net_r: number;
+    left_on_table_r: number;
+    avg_capture_pct: number;
+  };
+  unscored: {
+    count: number;
+    pct: number;
+    net_r: number;
+  };
+  clean_entry_exit_leak: {
+    count: number;
+    pct: number;
+    net_r: number;
+    left_on_table_r: number;
+  };
+  scratch_be: {
+    count: number;
+    pct: number;
+    net_r: number;
+  };
+  tight_be_leaks: {
+    count: number;
+    pct: number;
+    scratch_pct: number;
+    missed_r: number;
+    tickets: number[];
+  };
+  red_flag_capture_count: number;
+}
+
 export interface AuditStats {
   system_classification: SystemClassification;
   oos_survival: {
@@ -473,7 +558,10 @@ export interface AuditStats {
     disciplined_loss: ProcessMatrixQuadrant;
     lucky_gamble: ProcessMatrixQuadrant;
     self_inflicted_loss: ProcessMatrixQuadrant;
+    unscored?: ProcessMatrixQuadrant;
+    summary?: ProcessMatrixSummary;
   };
+  exit_audit?: ExitAuditStats;
 }
 
 export type BenchmarkMode = 'coin_flip_direction' | 'window_jitter' | 'random_session';

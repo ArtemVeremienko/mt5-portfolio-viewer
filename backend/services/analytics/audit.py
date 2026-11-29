@@ -1,10 +1,14 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
 from backend.infrastructure.db.migrations import parse_tag_list
+from backend.services.analytics.excursions import compute_trade_capture_metrics
+
+ProcessStatus = Literal["clean", "violation", "unscored"]
+ExitStatus = Literal["clean_exit", "exit_leak", "unscored"]
 
 
 def _slice_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
@@ -155,60 +159,230 @@ def compute_execution_drift(
     }
 
 
-def _is_bad_process(note: dict[str, Any]) -> bool:
-    """Return True when a trade has a mistake tag or overall grade 'C'."""
+def classify_process(note: dict[str, Any] | None) -> ProcessStatus:
+    """Classify trade process as 'clean', 'violation', or 'unscored'.
+
+    Scored trades (process_max > 0) use Process Score alone (>= 80% clean, < 80% violation).
+    Unscored legacy trades fall back to mistake tags and legacy A/B/C grades.
+    """
+    if not note:
+        return "unscored"
+
+    proc_score = note.get("process_score")
+    proc_max = note.get("process_max")
+    if proc_score is not None and proc_max is not None and int(proc_max) > 0:
+        return "clean" if int(proc_score) * 5 >= int(proc_max) * 4 else "violation"
+
     if parse_tag_list(note.get("mistake_tag")):
-        return True
+        return "violation"
+
     grades = [
         str(note.get(k, "") or "").strip().upper()
         for k in ("entry_grade", "execution_grade", "management_grade")
     ]
     valid = [g for g in grades if g in ("A", "B", "C")]
-    if valid and valid.count("C") >= 2:
-        return True
-    return "C" in valid and len(valid) == 1
+    if valid:
+        if valid.count("C") >= 2 or ("C" in valid and len(valid) == 1):
+            return "violation"
+        return "clean"
+
+    return "unscored"
+
+
+def classify_exit(note: dict[str, Any] | None) -> ExitStatus:
+    """Classify trade exit as 'clean_exit' (100%), 'exit_leak' (< 100%), or 'unscored'."""
+    if not note:
+        return "unscored"
+    exit_score = note.get("exit_score")
+    exit_max = note.get("exit_max")
+    if exit_score is not None and exit_max is not None and int(exit_max) > 0:
+        return "clean_exit" if int(exit_score) >= int(exit_max) else "exit_leak"
+    return "unscored"
+
+
+def _bucket_stats(r_list: list[float], total: int) -> dict[str, Any]:
+    cnt = len(r_list)
+    return {
+        "count": cnt,
+        "pct": round(cnt / total * 100.0, 1) if total else 0.0,
+        "net_r": round(float(sum(r_list)), 2) if r_list else 0.0,
+        "avg_r": round(float(np.mean(r_list)), 3) if r_list else 0.0,
+    }
 
 
 def compute_process_outcome_matrix(
     trade_deals: list[dict[str, Any]],
     notes_map: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Classify trades into the 2x2 Process vs. Outcome matrix."""
+    """Classify trades into the 2x2 Process vs. Outcome matrix, Unscored bucket, and 3-Number R Summary."""
     notes_lookup = notes_map or {}
     buckets: dict[str, list[float]] = {
         "disciplined_win": [],
         "disciplined_loss": [],
         "lucky_gamble": [],
         "self_inflicted_loss": [],
+        "unscored": [],
     }
 
     for t in trade_deals:
         ticket = int(t.get("ticket", 0) or 0)
-        note = notes_lookup.get(ticket, {})
-        bad_proc = _is_bad_process(note)
+        note = notes_lookup.get(ticket)
+        status = classify_process(note)
         is_win = float(t.get("net_profit", 0.0) or 0.0) > 0.0
         r_mult = float(t.get("r_multiple", 0.0) or 0.0)
 
-        if not bad_proc and is_win:
+        if status == "unscored":
+            buckets["unscored"].append(r_mult)
+        elif status == "clean" and is_win:
             buckets["disciplined_win"].append(r_mult)
-        elif not bad_proc and not is_win:
+        elif status == "clean" and not is_win:
             buckets["disciplined_loss"].append(r_mult)
-        elif bad_proc and is_win:
+        elif status == "violation" and is_win:
             buckets["lucky_gamble"].append(r_mult)
         else:
             buckets["self_inflicted_loss"].append(r_mult)
 
     total = len(trade_deals)
-    out: dict[str, Any] = {}
-    for key, r_list in buckets.items():
-        cnt = len(r_list)
-        out[key] = {
-            "count": cnt,
-            "pct": round(cnt / total * 100.0, 1) if total else 0.0,
-            "net_r": round(float(sum(r_list)), 2) if r_list else 0.0,
-            "avg_r": round(float(np.mean(r_list)), 3) if r_list else 0.0,
-        }
+    out: dict[str, Any] = {
+        key: _bucket_stats(r_list, total) for key, r_list in buckets.items()
+    }
+    clean_r = sum(buckets["disciplined_win"]) + sum(buckets["disciplined_loss"])
+    violation_r = sum(buckets["lucky_gamble"]) + sum(buckets["self_inflicted_loss"])
+    unscored_r = sum(buckets["unscored"])
+    total_r = clean_r + violation_r + unscored_r
+    out["summary"] = {
+        "total_r": round(float(total_r), 2),
+        "clean_process_r": round(float(clean_r), 2),
+        "violation_cost_r": round(float(violation_r), 2),
+        "unscored_r": round(float(unscored_r), 2),
+        "reviewed_count": total - len(buckets["unscored"]),
+        "total_count": total,
+    }
     return out
+
+
+def compute_exit_audit(
+    trade_deals: list[dict[str, Any]],
+    notes_map: dict[int, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compute Exit Score audit, Clean Entry + Exit Leak diagnostics, 0R scratch, and Tight-BE detector."""
+    notes_lookup = notes_map or {}
+    total = len(trade_deals)
+
+    clean_exit_r: list[float] = []
+    clean_exit_caps: list[float] = []
+
+    leak_r: list[float] = []
+    leak_left_r = 0.0
+    leak_caps: list[float] = []
+
+    unscored_r: list[float] = []
+
+    clean_entry_leak_r: list[float] = []
+    clean_entry_leak_left_r = 0.0
+
+    scratch_r: list[float] = []
+    tight_be_tickets: list[int] = []
+    tight_be_missed_r = 0.0
+
+    red_flag_count = 0
+
+    for t in trade_deals:
+        ticket = int(t.get("ticket", 0) or 0)
+        note = notes_lookup.get(ticket)
+        r_mult = float(t.get("r_multiple", 0.0) or 0.0)
+        post_exit_r = float(t.get("post_exit_mfe_r", 0.0) or 0.0)
+
+        if "effective_mfe_r" in t and "left_on_table_r" in t:
+            eff_mfe_r = float(t.get("effective_mfe_r") or 0.0)
+            cap_pct = t.get("capture_ratio_pct")
+            cap_band = t.get("capture_band")
+            left_r = float(t.get("left_on_table_r") or 0.0)
+        else:
+            cap = compute_trade_capture_metrics(
+                r_multiple=r_mult,
+                intra_mfe_r=float(t.get("mfe_r", 0.0) or 0.0),
+                post_exit_mfe_r=post_exit_r,
+                potential_mfe_r=note.get("potential_mfe_r") if note else None,
+            )
+            eff_mfe_r = float(cap["effective_mfe_r"])
+            cap_pct = cap["capture_ratio_pct"]
+            cap_band = cap["capture_band"]
+            left_r = float(cap["left_on_table_r"])
+
+        if eff_mfe_r > 0.0 and cap_band in ("leak", "reversal"):
+            red_flag_count += 1
+
+        if abs(r_mult) <= 0.15:
+            scratch_r.append(r_mult)
+            if post_exit_r >= 2.0:
+                tight_be_tickets.append(ticket)
+                tight_be_missed_r += max(0.0, post_exit_r - r_mult)
+
+        exit_status = classify_exit(note)
+        proc_status = classify_process(note)
+
+        if exit_status == "clean_exit":
+            clean_exit_r.append(r_mult)
+            if cap_pct is not None and eff_mfe_r > 0.0 and (r_mult > 0.0 or eff_mfe_r >= 1.0):
+                clean_exit_caps.append(max(0.0, float(cap_pct)))
+        elif exit_status == "exit_leak":
+            leak_r.append(r_mult)
+            leak_left_r += left_r
+            if cap_pct is not None and eff_mfe_r > 0.0 and (r_mult > 0.0 or eff_mfe_r >= 1.0):
+                leak_caps.append(max(0.0, float(cap_pct)))
+            if proc_status == "clean":
+                clean_entry_leak_r.append(r_mult)
+                clean_entry_leak_left_r += left_r
+        else:
+            unscored_r.append(r_mult)
+
+    scratch_cnt = len(scratch_r)
+    tight_be_cnt = len(tight_be_tickets)
+
+    return {
+        "clean_exit": {
+            "count": len(clean_exit_r),
+            "pct": round(len(clean_exit_r) / total * 100.0, 1) if total else 0.0,
+            "net_r": round(float(sum(clean_exit_r)), 2),
+            "avg_capture_pct": round(float(np.mean(clean_exit_caps)), 1)
+            if clean_exit_caps
+            else 0.0,
+        },
+        "exit_leak": {
+            "count": len(leak_r),
+            "pct": round(len(leak_r) / total * 100.0, 1) if total else 0.0,
+            "net_r": round(float(sum(leak_r)), 2),
+            "left_on_table_r": round(leak_left_r, 2),
+            "avg_capture_pct": round(float(np.mean(leak_caps)), 1) if leak_caps else 0.0,
+        },
+        "unscored": {
+            "count": len(unscored_r),
+            "pct": round(len(unscored_r) / total * 100.0, 1) if total else 0.0,
+            "net_r": round(float(sum(unscored_r)), 2),
+        },
+        "clean_entry_exit_leak": {
+            "count": len(clean_entry_leak_r),
+            "pct": round(len(clean_entry_leak_r) / total * 100.0, 1) if total else 0.0,
+            "net_r": round(float(sum(clean_entry_leak_r)), 2),
+            "left_on_table_r": round(clean_entry_leak_left_r, 2),
+        },
+        "scratch_be": {
+            "count": scratch_cnt,
+            "pct": round(scratch_cnt / total * 100.0, 1) if total else 0.0,
+            "net_r": round(float(sum(scratch_r)), 2),
+        },
+        "tight_be_leaks": {
+            "count": tight_be_cnt,
+            "pct": round(tight_be_cnt / total * 100.0, 1) if total else 0.0,
+            "scratch_pct": round(tight_be_cnt / scratch_cnt * 100.0, 1)
+            if scratch_cnt
+            else 0.0,
+            "missed_r": round(tight_be_missed_r, 2),
+            "tickets": tight_be_tickets,
+        },
+        "red_flag_capture_count": red_flag_count,
+    }
 
 
 def compute_audit_summary(
@@ -217,7 +391,7 @@ def compute_audit_summary(
     r_expectancy: float = 0.0,
     revenge_window_min: int = 30,
 ) -> dict[str, Any]:
-    """Compute system classification (poker/roulette/developing), OOS survival, drift, and matrix."""
+    """Compute system classification (poker/roulette/developing), OOS survival, drift, matrix, and exit audit."""
     n = len(trade_deals)
     if n < 30:
         classification = "developing"
@@ -233,4 +407,5 @@ def compute_audit_summary(
             trade_deals, notes_map, revenge_window_min=revenge_window_min
         ),
         "process_matrix": compute_process_outcome_matrix(trade_deals, notes_map),
+        "exit_audit": compute_exit_audit(trade_deals, notes_map),
     }

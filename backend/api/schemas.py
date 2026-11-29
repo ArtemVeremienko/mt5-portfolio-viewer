@@ -16,6 +16,31 @@ class TradeNotePayload(BaseModel):
     execution_grade: str = ""
     management_grade: str = ""
     initial_sl: float | None = Field(default=None, ge=0.0)
+    process_checks: dict[int, bool] | None = None
+    exit_checks: dict[int, bool] | None = None
+    potential_mfe_r: float | None = Field(default=None, ge=0.0)
+
+
+class CreateCriterionPayload(BaseModel):
+    kind: str
+    name: str
+    description: str = ""
+    sort_order: int | None = None
+
+
+class UpdateCriterionPayload(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    sort_order: int | None = None
+
+
+class CriterionResponse(BaseModel):
+    status: str
+    criterion: dict[str, Any]
+
+
+class CriteriaListResponse(BaseModel):
+    criteria: list[dict[str, Any]]
 
 
 class CreateTagPayload(BaseModel):

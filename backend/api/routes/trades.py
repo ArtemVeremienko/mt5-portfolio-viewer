@@ -39,6 +39,11 @@ def save_trade_note(
         if payload.initial_sl is not None and payload.initial_sl > 0
         else None
     )
+    clean_potential_mfe_r: float | None = (
+        round(float(payload.potential_mfe_r), 2)
+        if payload.potential_mfe_r is not None and payload.potential_mfe_r > 0
+        else None
+    )
     computed_initial_risk_r: float | None = None
 
     with SqliteUnitOfWork(db_path) as uow:
@@ -80,6 +85,11 @@ def save_trade_note(
             initial_sl=clean_initial_sl,
             initial_risk_r=computed_initial_risk_r,
             updated_at=int(time.time()),
+            process_checks=payload.process_checks,
+            exit_checks=payload.exit_checks,
+            potential_mfe_r=clean_potential_mfe_r,
+            update_process_checks="process_checks" in payload.model_fields_set,
+            update_exit_checks="exit_checks" in payload.model_fields_set,
         )
     return StatusResponse(status="ok")
 

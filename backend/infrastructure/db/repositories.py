@@ -7,6 +7,7 @@ import zlib
 from typing import Any
 
 from backend.infrastructure.db.migrations import (
+    VALID_CRITERIA_KINDS,
     VALID_TAG_KINDS,
     normalize_tag_category,
     parse_tag_list,
@@ -82,8 +83,9 @@ class DealRepository:
                 ticket, order_id, account_id, time, time_msc, type, entry, symbol,
                 volume, price, profit, swap, commission, sl, tp, open_time, open_price,
                 comment, magic, risk_r, r_multiple,
-                mae_price, mfe_price, mae_pips, mfe_pips, mae_amount, mfe_amount, mae_r, mfe_r
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                mae_price, mfe_price, mae_pips, mfe_pips, mae_amount, mfe_amount, mae_r, mfe_r,
+                post_exit_mfe_price, post_exit_mfe_pips, post_exit_mfe_amount, post_exit_mfe_r
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(account_id, ticket) DO UPDATE SET
                 profit=excluded.profit,
                 swap=excluded.swap,
@@ -102,7 +104,11 @@ class DealRepository:
                 mae_amount=excluded.mae_amount,
                 mfe_amount=excluded.mfe_amount,
                 mae_r=excluded.mae_r,
-                mfe_r=excluded.mfe_r
+                mfe_r=excluded.mfe_r,
+                post_exit_mfe_price=excluded.post_exit_mfe_price,
+                post_exit_mfe_pips=excluded.post_exit_mfe_pips,
+                post_exit_mfe_amount=excluded.post_exit_mfe_amount,
+                post_exit_mfe_r=excluded.post_exit_mfe_r
             """,
             [
                 (
@@ -135,6 +141,10 @@ class DealRepository:
                     d.get("mfe_amount", 0.0),
                     d.get("mae_r", 0.0),
                     d.get("mfe_r", 0.0),
+                    d.get("post_exit_mfe_price", 0.0),
+                    d.get("post_exit_mfe_pips", 0.0),
+                    d.get("post_exit_mfe_amount", 0.0),
+                    d.get("post_exit_mfe_r", 0.0),
                 )
                 for d in deals
             ],
@@ -226,29 +236,65 @@ class JournalRepository:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
 
+    def _attach_checks(self, notes: dict[int, dict[str, Any]]) -> dict[int, dict[str, Any]]:
+        if not notes:
+            return notes
+        for note in notes.values():
+            note["process_checks"] = {}
+            note["exit_checks"] = {}
+        tickets = list(notes.keys())
+        for i in range(0, len(tickets), 500):
+            chunk = tickets[i : i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"""
+                SELECT tnc.ticket, tnc.criterion_id, tnc.passed, rc.kind
+                FROM trade_note_checks tnc
+                JOIN review_criteria rc ON rc.id = tnc.criterion_id
+                WHERE tnc.ticket IN ({placeholders})
+                """,
+                tuple(chunk),
+            ).fetchall()
+            for r in rows:
+                t_id = int(r["ticket"])
+                c_id = int(r["criterion_id"])
+                passed = bool(r["passed"])
+                note_obj = notes.get(t_id)
+                if note_obj is None:
+                    continue
+                if r["kind"] == "process":
+                    note_obj["process_checks"][c_id] = passed
+                elif r["kind"] == "exit":
+                    note_obj["exit_checks"][c_id] = passed
+        return notes
+
     def get_notes_by_account(self, account_id: int) -> dict[int, dict[str, Any]]:
         rows = self._conn.execute(
             """
             SELECT ticket, note, setup_tag, mistake_tag, exit_tag,
                    entry_grade, execution_grade, management_grade,
-                   initial_sl, initial_risk_r, updated_at
+                   initial_sl, initial_risk_r,
+                   process_score, process_max, exit_score, exit_max,
+                   potential_mfe_r, updated_at
             FROM trade_notes
             WHERE account_id = ?
             """,
             (account_id,),
         ).fetchall()
-        return {int(r["ticket"]): dict(r) for r in rows}
+        return self._attach_checks({int(r["ticket"]): dict(r) for r in rows})
 
     def get_all_notes(self) -> dict[int, dict[str, Any]]:
         rows = self._conn.execute(
             """
             SELECT ticket, note, setup_tag, mistake_tag, exit_tag,
                    entry_grade, execution_grade, management_grade,
-                   initial_sl, initial_risk_r, updated_at
+                   initial_sl, initial_risk_r,
+                   process_score, process_max, exit_score, exit_max,
+                   potential_mfe_r, updated_at
             FROM trade_notes
             """
         ).fetchall()
-        return {int(r["ticket"]): dict(r) for r in rows}
+        return self._attach_checks({int(r["ticket"]): dict(r) for r in rows})
 
     def get_notes_for_accounts(self, account_ids: list[int]) -> dict[int, dict[str, Any]]:
         if not account_ids:
@@ -258,13 +304,52 @@ class JournalRepository:
             f"""
             SELECT ticket, note, setup_tag, mistake_tag, exit_tag,
                    entry_grade, execution_grade, management_grade,
-                   initial_sl, initial_risk_r, updated_at
+                   initial_sl, initial_risk_r,
+                   process_score, process_max, exit_score, exit_max,
+                   potential_mfe_r, updated_at
             FROM trade_notes
             WHERE account_id IN ({placeholders})
             """,
             tuple(account_ids),
         ).fetchall()
-        return {int(r["ticket"]): dict(r) for r in rows}
+        return self._attach_checks({int(r["ticket"]): dict(r) for r in rows})
+
+    def _sync_axis_checks(
+        self,
+        cursor: sqlite3.Cursor,
+        ticket: int,
+        kind: str,
+        checks: dict[int, bool] | None,
+    ) -> tuple[int | None, int | None]:
+        cursor.execute(
+            """
+            DELETE FROM trade_note_checks
+            WHERE ticket = ?
+              AND criterion_id IN (SELECT id FROM review_criteria WHERE kind = ?)
+            """,
+            (ticket, kind),
+        )
+        if not checks:
+            return None, None
+
+        crit_rows = cursor.execute(
+            "SELECT id, is_active FROM review_criteria WHERE kind = ?",
+            (kind,),
+        ).fetchall()
+        all_ids = {int(r["id"]) for r in crit_rows}
+        active_ids = {int(r["id"]) for r in crit_rows if int(r["is_active"] or 0) == 1}
+
+        valid_checks = {int(k): bool(v) for k, v in checks.items() if int(k) in all_ids}
+        if not valid_checks:
+            return None, None
+
+        cursor.executemany(
+            "INSERT INTO trade_note_checks (ticket, criterion_id, passed) VALUES (?, ?, ?)",
+            [(ticket, cid, 1 if passed else 0) for cid, passed in valid_checks.items()],
+        )
+        score = sum(1 for passed in valid_checks.values() if passed)
+        max_score = max(len(active_ids), len(valid_checks)) if active_ids else len(valid_checks)
+        return score, max_score
 
     def upsert_note(
         self,
@@ -280,6 +365,11 @@ class JournalRepository:
         initial_sl: float | None = None,
         initial_risk_r: float | None = None,
         updated_at: int = 0,
+        process_checks: dict[int, bool] | None = None,
+        exit_checks: dict[int, bool] | None = None,
+        potential_mfe_r: float | None = None,
+        update_process_checks: bool = True,
+        update_exit_checks: bool = True,
     ) -> None:
         cursor = self._conn.cursor()
         parsed_mistakes = parse_tag_list(mistake_tag)
@@ -292,9 +382,9 @@ class JournalRepository:
             INSERT INTO trade_notes (
                 ticket, account_id, note, setup_tag, mistake_tag, exit_tag,
                 entry_grade, execution_grade, management_grade,
-                initial_sl, initial_risk_r, updated_at
+                initial_sl, initial_risk_r, potential_mfe_r, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(ticket) DO UPDATE SET
                 account_id=excluded.account_id,
                 note=excluded.note,
@@ -306,6 +396,7 @@ class JournalRepository:
                 management_grade=excluded.management_grade,
                 initial_sl=excluded.initial_sl,
                 initial_risk_r=excluded.initial_risk_r,
+                potential_mfe_r=excluded.potential_mfe_r,
                 updated_at=excluded.updated_at
             """,
             (
@@ -320,9 +411,31 @@ class JournalRepository:
                 management_grade,
                 initial_sl,
                 initial_risk_r,
+                potential_mfe_r,
                 updated_at,
             ),
         )
+
+        if update_process_checks:
+            proc_score, proc_max = self._sync_axis_checks(cursor, ticket, "process", process_checks)
+            cursor.execute(
+                """
+                UPDATE trade_notes
+                SET process_score = ?, process_max = ?
+                WHERE ticket = ?
+                """,
+                (proc_score, proc_max, ticket),
+            )
+        if update_exit_checks:
+            exit_score, exit_max = self._sync_axis_checks(cursor, ticket, "exit", exit_checks)
+            cursor.execute(
+                """
+                UPDATE trade_notes
+                SET exit_score = ?, exit_max = ?
+                WHERE ticket = ?
+                """,
+                (exit_score, exit_max, ticket),
+            )
 
         # Sync normalized trade_note_tags join table across setup, exit, and mistake tags
         cursor.execute("DELETE FROM trade_note_tags WHERE ticket = ?", (ticket,))
@@ -554,6 +667,187 @@ class JournalRepository:
             "kind": kind,
             "name": name,
             "affected_trades": len(affected),
+        }
+
+    def get_review_criteria(
+        self, kind: str | None = None, include_inactive: bool = False
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if kind:
+            clean_kind = kind.strip().lower()
+            if clean_kind not in VALID_CRITERIA_KINDS:
+                raise ValueError(f"Invalid criterion kind: {kind}")
+            clauses.append("kind = ?")
+            params.append(clean_kind)
+        if not include_inactive:
+            clauses.append("is_active = 1")
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._conn.execute(
+            f"""
+            SELECT id, kind, name, description, sort_order, is_active, is_default, created_at
+            FROM review_criteria
+            {where_sql}
+            ORDER BY kind ASC, sort_order ASC, id ASC
+            """,
+            tuple(params),
+        ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "kind": str(r["kind"]),
+                "name": str(r["name"]),
+                "description": str(r["description"] or ""),
+                "sort_order": int(r["sort_order"] or 0),
+                "is_active": bool(r["is_active"]),
+                "is_default": bool(r["is_default"]),
+                "created_at": int(r["created_at"] or 0),
+            }
+            for r in rows
+        ]
+
+    def create_review_criterion(
+        self,
+        kind: str,
+        name: str,
+        description: str = "",
+        sort_order: int | None = None,
+    ) -> dict[str, Any]:
+        clean_kind = (kind or "").strip().lower()
+        clean_name = (name or "").strip()
+        clean_desc = (description or "").strip()
+        if clean_kind not in VALID_CRITERIA_KINDS:
+            raise ValueError(f"Invalid criterion kind: {kind}")
+        if not clean_name:
+            raise ValueError("Criterion name cannot be empty")
+        name_lower = clean_name.lower()
+
+        if sort_order is None:
+            max_row = self._conn.execute(
+                "SELECT COALESCE(MAX(sort_order), 0) AS m FROM review_criteria WHERE kind = ?",
+                (clean_kind,),
+            ).fetchone()
+            resolved_order = int(max_row["m"] if max_row else 0) + 1
+        else:
+            resolved_order = int(sort_order)
+
+        existing = self._conn.execute(
+            "SELECT id, is_active, is_default, created_at FROM review_criteria WHERE kind = ? AND name_lower = ?",
+            (clean_kind, name_lower),
+        ).fetchone()
+        if existing:
+            if int(existing["is_active"] or 0) == 1:
+                raise ValueError(f"Criterion '{clean_name}' already exists for {clean_kind}")
+            cid = int(existing["id"])
+            self._conn.execute(
+                """
+                UPDATE review_criteria
+                SET name = ?, description = ?, sort_order = ?, is_active = 1
+                WHERE id = ?
+                """,
+                (clean_name, clean_desc, resolved_order, cid),
+            )
+            return {
+                "id": cid,
+                "kind": clean_kind,
+                "name": clean_name,
+                "description": clean_desc,
+                "sort_order": resolved_order,
+                "is_active": True,
+                "is_default": bool(existing["is_default"]),
+                "created_at": int(existing["created_at"] or 0),
+            }
+
+        now_ts = int(time.time())
+        cur = self._conn.execute(
+            """
+            INSERT INTO review_criteria (
+                kind, name, name_lower, description, sort_order, is_active, is_default, created_at
+            ) VALUES (?, ?, ?, ?, ?, 1, 0, ?)
+            """,
+            (clean_kind, clean_name, name_lower, clean_desc, resolved_order, now_ts),
+        )
+        return {
+            "id": int(cur.lastrowid or 0),
+            "kind": clean_kind,
+            "name": clean_name,
+            "description": clean_desc,
+            "sort_order": resolved_order,
+            "is_active": True,
+            "is_default": False,
+            "created_at": now_ts,
+        }
+
+    def update_review_criterion(
+        self,
+        criterion_id: int,
+        name: str | None = None,
+        description: str | None = None,
+        sort_order: int | None = None,
+    ) -> dict[str, Any]:
+        row = self._conn.execute(
+            """
+            SELECT id, kind, name, description, sort_order, is_active, is_default, created_at
+            FROM review_criteria
+            WHERE id = ?
+            """,
+            (criterion_id,),
+        ).fetchone()
+        if not row:
+            raise ValueError("Criterion not found")
+
+        kind = str(row["kind"])
+        new_name = (name if name is not None else str(row["name"])).strip()
+        if not new_name:
+            raise ValueError("Criterion name cannot be empty")
+        new_lower = new_name.lower()
+
+        conflict = self._conn.execute(
+            "SELECT id FROM review_criteria WHERE kind = ? AND name_lower = ? AND id != ?",
+            (kind, new_lower, criterion_id),
+        ).fetchone()
+        if conflict:
+            raise ValueError(f"Criterion '{new_name}' already exists for {kind}")
+
+        new_desc = (
+            description.strip() if description is not None else str(row["description"] or "")
+        )
+        new_order = int(sort_order) if sort_order is not None else int(row["sort_order"] or 0)
+
+        self._conn.execute(
+            """
+            UPDATE review_criteria
+            SET name = ?, name_lower = ?, description = ?, sort_order = ?
+            WHERE id = ?
+            """,
+            (new_name, new_lower, new_desc, new_order, criterion_id),
+        )
+        return {
+            "id": int(row["id"]),
+            "kind": kind,
+            "name": new_name,
+            "description": new_desc,
+            "sort_order": new_order,
+            "is_active": bool(row["is_active"]),
+            "is_default": bool(row["is_default"]),
+            "created_at": int(row["created_at"] or 0),
+        }
+
+    def delete_review_criterion(self, criterion_id: int) -> dict[str, Any]:
+        row = self._conn.execute(
+            "SELECT id, kind, name FROM review_criteria WHERE id = ?",
+            (criterion_id,),
+        ).fetchone()
+        if not row:
+            raise ValueError("Criterion not found")
+        self._conn.execute(
+            "UPDATE review_criteria SET is_active = 0 WHERE id = ?",
+            (criterion_id,),
+        )
+        return {
+            "archived_id": int(row["id"]),
+            "kind": str(row["kind"]),
+            "name": str(row["name"]),
         }
 
 

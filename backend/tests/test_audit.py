@@ -12,6 +12,7 @@ from backend.infrastructure.mt5.simulator import SimulatedMT5Gateway
 from backend.services.analytics.audit import (
     compute_audit_summary,
     compute_execution_drift,
+    compute_exit_audit,
     compute_oos_survival,
     compute_process_outcome_matrix,
 )
@@ -220,3 +221,69 @@ def test_portfolio_and_benchmark_audit_routes(tmp_path: Path) -> None:
         )
         assert bench.status_code == 200
         assert bench.json()["total_trades"] == 1
+
+
+def test_process_score_thresholds_unscored_summary_and_system_filter() -> None:
+    deals = [
+        {"ticket": 1, "position_id": 1, "type": 2, "entry": 0, "time": 100, "profit": 1000.0},
+        # 10: scored 4/5 (80% Clean), winner +2.0R, exit 2/3 (Exit Leak, left 1.0R)
+        {
+            **_make_deal(10, open_time=200, close_time=300, r_multiple=2.0, net_profit=200.0),
+            "effective_mfe_r": 3.0,
+            "capture_ratio_pct": 66.7,
+            "capture_band": "ideal",
+            "left_on_table_r": 1.0,
+            "post_exit_mfe_r": 3.0,
+        },
+        # 11: scored 3/5 (60% Violation), loser -1.0R, exit 3/3 (Clean Exit)
+        {
+            **_make_deal(11, open_time=400, close_time=500, r_multiple=-1.0, net_profit=-100.0),
+            "effective_mfe_r": 0.2,
+            "capture_ratio_pct": -500.0,
+            "capture_band": "loss",
+            "left_on_table_r": 1.2,
+            "post_exit_mfe_r": 0.0,
+        },
+        # 12: unscored (no process_score, no legacy grades, no mistake tags) + scratch Tight-BE
+        {
+            **_make_deal(12, open_time=600, close_time=700, r_multiple=0.05, net_profit=5.0),
+            "effective_mfe_r": 2.4,
+            "capture_ratio_pct": 2.1,
+            "capture_band": "leak",
+            "left_on_table_r": 2.35,
+            "post_exit_mfe_r": 2.4,
+        },
+    ]
+    notes_map = {
+        10: {"process_score": 4, "process_max": 5, "exit_score": 2, "exit_max": 3, "mistake_tag": ""},
+        11: {"process_score": 3, "process_max": 5, "exit_score": 3, "exit_max": 3, "mistake_tag": ""},
+        12: {"mistake_tag": ""},
+    }
+
+    matrix = compute_process_outcome_matrix(deals[1:], notes_map)  # type: ignore[arg-type]
+    assert matrix["disciplined_win"]["count"] == 1
+    assert matrix["self_inflicted_loss"]["count"] == 1
+    assert matrix["unscored"]["count"] == 1
+    assert matrix["summary"]["total_r"] == 1.05
+    assert matrix["summary"]["clean_process_r"] == 2.0
+    assert matrix["summary"]["violation_cost_r"] == -1.0
+    assert matrix["summary"]["unscored_r"] == 0.05
+    assert matrix["summary"]["reviewed_count"] == 2
+    assert matrix["summary"]["total_count"] == 3
+
+    # System Only excludes ticket 11 (Violation), keeps 10 (Clean) and 12 (Unscored)
+    scoped, _, _, _ = filter_and_scope_deals(deals, notes_map=notes_map, exclude_mistakes=True)
+    assert [d["ticket"] for d in scoped if d.get("type") != 2] == [10, 12]
+
+    exit_audit = compute_exit_audit(deals[1:], notes_map)  # type: ignore[arg-type]
+    assert exit_audit["clean_exit"]["count"] == 1
+    assert exit_audit["exit_leak"]["count"] == 1
+    assert exit_audit["exit_leak"]["left_on_table_r"] == 1.0
+    assert exit_audit["unscored"]["count"] == 1
+    assert exit_audit["clean_entry_exit_leak"]["count"] == 1
+    assert exit_audit["clean_entry_exit_leak"]["left_on_table_r"] == 1.0
+    assert exit_audit["scratch_be"]["count"] == 1
+    assert exit_audit["tight_be_leaks"]["count"] == 1
+    assert exit_audit["tight_be_leaks"]["missed_r"] == 2.35
+    assert exit_audit["tight_be_leaks"]["tickets"] == [12]
+    assert exit_audit["red_flag_capture_count"] == 1

@@ -11,7 +11,7 @@ All persistence lives in a single embedded **SQLite** database at `data/portfoli
   - `PRAGMA busy_timeout=5000;` — 5-second lock wait preventing transient `database is locked` errors.
   - `row_factory = sqlite3.Row` — dict-like column access.
 - **Transaction Boundary**: Every `with SqliteUnitOfWork(db_path) as uow:` opens a connection, commits on clean exit, rolls back on exception, and always closes the handle.
-- **Schema Versioning**: Tracked via `PRAGMA user_version` (currently **`5`**) in `backend/infrastructure/db/migrations.py`.
+- **Schema Versioning**: Tracked via `PRAGMA user_version` (currently **`7`**) in `backend/infrastructure/db/migrations.py`.
 
 ---
 
@@ -23,6 +23,8 @@ erDiagram
     accounts ||--o{ equity_snapshots : "login -> account_id"
     trade_notes ||--o{ trade_note_tags : "ticket -> ticket (CASCADE)"
     review_tags ||--o{ trade_note_tags : "id -> tag_id (CASCADE)"
+    trade_notes ||--o{ trade_note_checks : "ticket -> ticket (CASCADE)"
+    review_criteria ||--o{ trade_note_checks : "id -> criterion_id (CASCADE)"
     deals ||--o{ trade_candles : "(ticket)"
 
     accounts {
@@ -71,6 +73,10 @@ erDiagram
         REAL mfe_amount
         REAL mae_r
         REAL mfe_r
+        REAL post_exit_mfe_price
+        REAL post_exit_mfe_pips
+        REAL post_exit_mfe_amount
+        REAL post_exit_mfe_r
     }
 
     equity_snapshots {
@@ -94,7 +100,32 @@ erDiagram
         TEXT entry_grade
         TEXT execution_grade
         TEXT management_grade
+        REAL initial_sl
+        REAL initial_risk_r
+        INTEGER process_score
+        INTEGER process_max
+        INTEGER exit_score
+        INTEGER exit_max
+        REAL potential_mfe_r
         INTEGER updated_at
+    }
+
+    review_criteria {
+        INTEGER id PK
+        TEXT kind
+        TEXT name
+        TEXT name_lower
+        TEXT description
+        INTEGER sort_order
+        INTEGER is_active
+        INTEGER is_default
+        INTEGER created_at
+    }
+
+    trade_note_checks {
+        INTEGER ticket PK_FK
+        INTEGER criterion_id PK_FK
+        INTEGER passed
     }
 
     review_tags {
@@ -137,11 +168,13 @@ erDiagram
 | Table | Primary Key | Foreign Keys | Indexes | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
 | **`accounts`** | `login` | — | PK | Synced MT5 account metadata and latest balance/equity/margin. |
-| **`deals`** | `(account_id, ticket)` | `account_id -> accounts(login)` | `idx_deals_acc_time(account_id, time)`<br>`idx_deals_acc_entry_time(account_id, entry, time)`<br>`idx_deals_symbol(account_id, symbol)`<br>`idx_deals_ticket(ticket)` | Closed trades, balance cashflows, 1R risk, and MAE/MFE excursions. Account-scoped PK prevents multi-broker ticket collisions. |
+| **`deals`** | `(account_id, ticket)` | `account_id -> accounts(login)` | `idx_deals_acc_time(account_id, time)`<br>`idx_deals_acc_entry_time(account_id, entry, time)`<br>`idx_deals_symbol(account_id, symbol)`<br>`idx_deals_ticket(ticket)` | Closed trades, balance cashflows, 1R risk, intra-trade MAE/MFE, and 60m SL-safe post-exit MFE. Account-scoped PK prevents multi-broker ticket collisions. |
 | **`equity_snapshots`** | `id` (auto) | `account_id -> accounts(login)` | `idx_snapshots_acc_time(account_id, timestamp)` | Periodic 60s account snapshots with 30-day rolling retention pruning. |
-| **`trade_notes`** | `ticket` | — | `idx_notes_acc(account_id)` | Freeform journal notes, execution grades (`A`/`B`/`C`/`D`/`F`), and synchronized tag text projections. |
+| **`trade_notes`** | `ticket` | — | `idx_notes_acc(account_id)` | Freeform journal notes, manual `initial_sl`/`potential_mfe_r` overrides, snapshotted Process/Exit scores, legacy grades (`A`/`B`/`C`), and synchronized tag text projections. |
 | **`review_tags`** | `id` (auto) | — | `UNIQUE(kind, name_lower)`<br>`idx_review_tags_kind(kind)` | Tag library across `setup`, `exit`, and `mistake` (`entry` / `exit_mgmt` categories). |
 | **`trade_note_tags`** | `(ticket, tag_id)` | `ticket -> trade_notes(ticket) ON DELETE CASCADE`<br>`tag_id -> review_tags(id) ON DELETE CASCADE` | `idx_trade_note_tags_tag(tag_id)` | Normalized M:N join table for `setup`, `exit`, and `mistake` tags enabling indexed usage counts, merges, and cascading deletes. |
+| **`review_criteria`** | `id` (auto) | — | `UNIQUE(kind, name_lower)`<br>`idx_review_criteria_kind_active(kind, is_active, sort_order)` | Customizable binary checklist criteria (`process` and `exit`), seeded with 5 Process + 3 Exit items and soft-archived via `is_active = 0`. |
+| **`trade_note_checks`** | `(ticket, criterion_id)` | `ticket -> trade_notes(ticket) ON DELETE CASCADE`<br>`criterion_id -> review_criteria(id) ON DELETE CASCADE` | `idx_trade_note_checks_criterion(criterion_id)` | Normalized binary check results (`passed` 0/1) per trade note. |
 | **`trade_candles`** | `(ticket, timeframe)` | — | `idx_trade_candles_cached_at(cached_at)` | Cache-aside OHLC bars (`h1`, `m5`, `m1`) stored zlib-compressed in `candles_blob` (with legacy `candles_json` read fallback) and TTL eviction. |
 | **`symbol_candles`** | `(symbol, timeframe)` | — | PK | Broad historical OHLC range cache (`from_ts`..`to_ts`) stored zlib-compressed in `candles_blob` for `random_session` benchmarking, managed via `SymbolCandleRepository`. |
 
@@ -154,6 +187,8 @@ erDiagram
 - **`v3`**: Created `trade_note_tags` join table (`ON DELETE CASCADE`), seeded default `exit` and `mistake` presets, and backfilled legacy `trade_notes` tags.
 - **`v4`**: Rebuilt `deals` with composite `PRIMARY KEY (account_id, ticket)` + `idx_deals_ticket`, normalized `setup` and `exit` tags into `trade_note_tags`, added `candles_blob BLOB` and `idx_trade_candles_cached_at` on `trade_candles`.
 - **`v5`**: Created `symbol_candles` table (`PRIMARY KEY (symbol, timeframe)`) for broad historical OHLC range caching.
+- **`v6`**: Added `initial_sl` and `initial_risk_r` manual 1R override columns to `trade_notes`.
+- **`v7`**: Created `review_criteria` and `trade_note_checks` tables; added `process_score`, `process_max`, `exit_score`, `exit_max`, `potential_mfe_r` to `trade_notes`; added `post_exit_mfe_price`, `post_exit_mfe_pips`, `post_exit_mfe_amount`, `post_exit_mfe_r` to `deals`; seeded 5 Process + 3 Exit checklist items and behavioral tags (`Clean Exit`, `FOMO Reaction`, `Counter-Impulse`, `Mid-Range`, `Bad Timing`, `Tight BE`, `Fear Exit`, `Overheld Target`).
 
 ---
 

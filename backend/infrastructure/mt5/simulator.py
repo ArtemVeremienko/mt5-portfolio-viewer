@@ -149,6 +149,7 @@ class SimulatedMT5Gateway:
         }
 
         rng = random.Random(self._seed)
+        post_rng = random.Random(f"{self._seed}:post_exit")
         curr_ts = start_ts + 86400
         end_ts = int(time.time()) - 3600
         ticket_id = 1000002
@@ -202,6 +203,12 @@ class SimulatedMT5Gateway:
             mae_pips_val = round((mae_amt / max(1.0, vol * 10.0)), 1)
             mfe_pips_val = round((mfe_amt / max(1.0, vol * 10.0)), 1)
 
+            post_exit_mfe_r = round(
+                max(0.0, mfe_r * post_rng.uniform(0.7, 1.45)), 2
+            )
+            post_exit_amt = round(post_exit_mfe_r * risk_1r, 2)
+            post_exit_pips = round((post_exit_amt / max(1.0, vol * 10.0)), 1)
+
             deals.append(
                 {
                     "ticket": ticket_id,
@@ -235,6 +242,10 @@ class SimulatedMT5Gateway:
                     "mfe_amount": mfe_amt,
                     "mae_r": mae_r,
                     "mfe_r": mfe_r,
+                    "post_exit_mfe_price": round(sl_distance * post_exit_mfe_r, 5),
+                    "post_exit_mfe_pips": post_exit_pips,
+                    "post_exit_mfe_amount": post_exit_amt,
+                    "post_exit_mfe_r": post_exit_mfe_r,
                 }
             )
             ticket_id += 1
